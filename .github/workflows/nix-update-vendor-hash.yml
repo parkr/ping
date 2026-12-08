@@ -1,19 +1,30 @@
 name: Nix update vendorHash
-# Run manually from a PR branch ("Use workflow from") after go.mod / go.sum change.
+# Runs on every Dependabot PR. For other PRs, run manually from the PR branch
+# ("Use workflow from") after go.mod / go.sum change.
 on:
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: write
 jobs:
   update:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
+    env:
+      # On pull_request, ref_name is the merge ref, so use the PR's own branch.
+      BRANCH: ${{ github.head_ref || github.ref_name }}
     steps:
     - name: Refuse to run on the default branch
-      if: ${{ github.ref_name == github.event.repository.default_branch }}
+      if: ${{ env.BRANCH == github.event.repository.default_branch }}
       run: |
-        echo "::error::Select a PR branch, not ${{ github.ref_name }}."
+        echo "::error::Select a PR branch, not $BRANCH."
         exit 1
     - uses: actions/checkout@v7
+      with:
+        ref: ${{ env.BRANCH }}
     - uses: DeterminateSystems/nix-installer-action@main
     - name: Update and commit vendorHash
       run: |
@@ -24,5 +35,6 @@ jobs:
         fi
         git config user.name "github-actions[bot]"
         git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-        git commit -m "nix: update vendorHash" nix/package.nix
-        git push origin "HEAD:${{ github.ref_name }}"
+        # [dependabot skip] lets Dependabot keep rebasing the PR over this commit.
+        git commit -m "nix: update vendorHash" -m "[dependabot skip]" nix/package.nix
+        git push origin "HEAD:refs/heads/$BRANCH"
