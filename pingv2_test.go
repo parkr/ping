@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -150,6 +151,67 @@ func TestPingV2_Success(t *testing.T) {
 	if visitCountEnd != visitCountStart {
 		t.Errorf("visit was saved but shouldn't have been, got %v want %v",
 			visitCountEnd, visitCountStart)
+	}
+}
+
+func TestPingV2_ConfiguredBaseURL(t *testing.T) {
+	request, err := http.NewRequest("GET", "/ping?v=2", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	request.Header.Set("Referer", "http://example.org/root")
+	request.Header.Set("User-Agent", "go test client")
+
+	recorder := httptest.NewRecorder()
+	handler := NewHandler([]string{"example.org"}, "https://analytics.example.net")
+	handler.ServeHTTP(recorder, request)
+
+	assertStatusCode(t, recorder, http.StatusOK)
+
+	if got := recorder.Header().Get("Content-Type"); got != "application/javascript" {
+		t.Errorf("Content-Type = %q, want %q", got, "application/javascript")
+	}
+
+	body := recorder.Body.String()
+	wantLen := strconv.Itoa(len(body))
+	if got := recorder.Header().Get("Content-Length"); got != wantLen {
+		t.Errorf("Content-Length = %q, want %q", got, wantLen)
+	}
+
+	wantTarget := `new URL("https://analytics.example.net/submit.js")`
+	if !strings.Contains(body, wantTarget) {
+		t.Errorf("pingv2 body does not contain expected target %q, got:\n%s",
+			wantTarget, body)
+	}
+	if strings.Contains(body, "ping.parkermoo.re") {
+		t.Errorf("pingv2 body unexpectedly contains hardcoded ping.parkermoo.re:\n%s", body)
+	}
+}
+
+func TestPingV2_EmptyBaseURLFallback(t *testing.T) {
+	request, err := http.NewRequest("GET", "/ping.js?v=2", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	request.Header.Set("Referer", "http://example.org/root")
+	request.Header.Set("User-Agent", "go test client")
+
+	recorder := httptest.NewRecorder()
+	handler := NewHandler([]string{"example.org"}, "")
+	handler.ServeHTTP(recorder, request)
+
+	assertStatusCode(t, recorder, http.StatusOK)
+
+	body := recorder.Body.String()
+	wantTarget := "new URL('/submit.js', window.location.origin)"
+	if !strings.Contains(body, wantTarget) {
+		t.Errorf("pingv2 body does not contain expected fallback %q, got:\n%s",
+			wantTarget, body)
+	}
+	if strings.Contains(body, "ping.parkermoo.re") {
+		t.Errorf("pingv2 body unexpectedly contains hardcoded ping.parkermoo.re:\n%s", body)
 	}
 }
 
