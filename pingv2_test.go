@@ -1,6 +1,7 @@
 package ping
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -381,4 +382,96 @@ func TestSubmitV2_Success_PreservesXForwardedForOverRemoteAddr(t *testing.T) {
 	if visit.IP != expectedIP {
 		t.Errorf("expected visit ip %q, got: %v", expectedIP, visit.IP)
 	}
+}
+
+func TestSubmitV2_BodyTooLarge(t *testing.T) {
+	origDB := db
+	testDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("unexpected error initializing database: %+v", err)
+	}
+	db = testDB
+	defer func() {
+		_ = testDB.Close()
+		db = origDB
+	}()
+
+	handler := NewHandler([]string{"example.org"}, "")
+	oversizedBody := "host=example.org&path=/" + strings.Repeat("a", maxBodyBytes)
+
+	for _, tc := range []struct {
+		name string
+		body io.Reader
+	}{
+		{"known content length", strings.NewReader(oversizedBody)},
+		{"unknown content length", io.NopCloser(strings.NewReader(oversizedBody))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, "/submit.js", tc.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("User-Agent", "go test client")
+			req.Header.Set("Referer", "https://example.org/")
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			assertStatusCode(t, rec, http.StatusRequestEntityTooLarge)
+			verifyCorsHeaders(t, rec, "https://example.org")
+		})
+	}
+}
+
+func TestSubmitV2_MultipartRejected(t *testing.T) {
+	origDB := db
+	testDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("unexpected error initializing database: %+v", err)
+	}
+	db = testDB
+	defer func() {
+		_ = testDB.Close()
+		db = origDB
+	}()
+
+	body := "--testbound\r\nContent-Disposition: form-data; name=\"host\"\r\n\r\nexample.org\r\n--testbound\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n/multipart\r\n--testbound--\r\n"
+	req, err := http.NewRequest(http.MethodPost, "/submit.js", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=testbound")
+	req.Header.Set("User-Agent", "go test client")
+	req.Header.Set("Referer", "https://example.org/")
+
+	rec := httptest.NewRecorder()
+	handler := NewHandler([]string{"example.org"}, "")
+	handler.ServeHTTP(rec, req)
+
+	assertStatusCode(t, rec, http.StatusUnsupportedMediaType)
+	verifyCorsHeaders(t, rec, "https://example.org")
+
+	views, err := analytics.ViewsForHostPath(db, "example.org", "/multipart")
+	if err != nil {
+		t.Fatalf("error querying views: %v", err)
+	}
+	if views != 0 {
+		t.Errorf("expected 0 visits recorded for multipart request, got %d", views)
+	}
+}
+
+func TestSubmitV2_OptionsPreflightStillAllowed(t *testing.T) {
+	req, err := http.NewRequest(http.MethodOptions, "/submit.js", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Origin", "https://example.org")
+
+	rec := httptest.NewRecorder()
+	handler := NewHandler([]string{"example.org"}, "")
+	handler.ServeHTTP(rec, req)
+
+	assertStatusCode(t, rec, http.StatusNoContent)
+	verifyCorsHeaders(t, rec, "https://example.org")
 }
