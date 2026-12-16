@@ -362,6 +362,63 @@ func TestCountsAllowedHostNormalized(t *testing.T) {
 	assertStatusCode(t, recorder2, http.StatusOK)
 }
 
+func TestCountsExactJSONSerialization(t *testing.T) {
+	origDB := db
+	defer func() { db = origDB }()
+
+	testDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("unexpected error initializing database: %+v", err)
+	}
+	defer testDB.Close()
+	db = testDB
+
+	_, err = db.Exec(`
+		INSERT INTO visits (ip, host, path, user_agent, created_at) VALUES
+		('10.0.0.1', 'example.org', '/exact', 'ua', '2026-01-01 00:00:00'),
+		('10.0.0.1', 'example.org', '/exact', 'ua', '2026-01-01 00:00:01'),
+		('10.0.0.2', 'example.org', '/exact', 'ua', '2026-01-01 00:00:02');`)
+	if err != nil {
+		t.Fatalf("unexpected error seeding visits: %v", err)
+	}
+
+	handler := NewHandler([]string{"example.org"}, "")
+
+	for _, tc := range []struct {
+		name     string
+		target   string
+		wantBody string
+	}{
+		{
+			name:     "non-zero counts",
+			target:   "/counts?host=example.org&path=/exact",
+			wantBody: `{"views":3,"visitors":2}`,
+		},
+		{
+			name:     "zero counts",
+			target:   "/counts?host=example.org&path=/missing",
+			wantBody: `{"views":0,"visitors":0}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, tc.target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			assertStatusCode(t, rec, http.StatusOK)
+			if ct := rec.Header().Get("Content-Type"); ct != "application/json; charset=utf-8" {
+				t.Errorf("Content-Type = %q, want %q", ct, "application/json; charset=utf-8")
+			}
+			if got := rec.Body.String(); got != tc.wantBody {
+				t.Errorf("body = %q, want %q", got, tc.wantBody)
+			}
+		})
+	}
+}
+
 func TestAllOptionsPreflight(t *testing.T) {
 	t.Run("disabled when adminToken is empty", func(t *testing.T) {
 		request, err := http.NewRequest(http.MethodOptions, "/all", nil)

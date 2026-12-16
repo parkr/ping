@@ -316,7 +316,7 @@ func (c countsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !c.allowedHosts[strings.ToLower(strings.TrimSpace(host))] {
+	if !c.allowedHosts[host] && !c.allowedHosts[strings.ToLower(strings.TrimSpace(host))] {
 		jsonError(w, http.StatusUnauthorized, "unauthorized host")
 		return
 	}
@@ -326,24 +326,23 @@ func (c countsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	views, err := analytics.ViewsForHostPath(db, host, path)
+	views, visitors, err := analytics.CountsForHostPath(db, host, path)
 	if err != nil {
-		log.Printf("error querying views: %v", err)
+		log.Printf("error querying counts: %v", err)
 		jsonError(w, http.StatusInternalServerError, "unable to query analytics")
 		return
 	}
 
-	visitors, err := analytics.VisitorsForHostPath(db, host, path)
-	if err != nil {
-		log.Printf("error querying visitors: %v", err)
-		jsonError(w, http.StatusInternalServerError, "unable to query analytics")
-		return
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	var buf [64]byte
+	out := append(buf[:0], `{"views":`...)
+	out = strconv.AppendInt(out, int64(views), 10)
+	out = append(out, `,"visitors":`...)
+	out = strconv.AppendInt(out, int64(visitors), 10)
+	out = append(out, '}')
+	if _, err := w.Write(out); err != nil {
+		log.Printf("error writing json response: %v", err)
 	}
-
-	writeJsonResponse(w, map[string]int{
-		"views":    views,
-		"visitors": visitors,
-	})
 }
 
 // parsePagination reads optional limit (default 100, max 1000) and offset (>= 0) parameters.
@@ -371,16 +370,8 @@ func parsePagination(r *http.Request) (limit, offset int, err error) {
 	return limit, offset, nil
 }
 
-// paginateEntries slices entries safely, returning []string{} when empty or offset is out of range.
-func paginateEntries(entries []string, limit, offset int) []string {
-	if limit <= 0 || offset < 0 || offset >= len(entries) {
-		return []string{}
-	}
-	end := len(entries)
-	if limit < end-offset {
-		end = offset + limit
-	}
-	return entries[offset:end]
+type entriesResponse struct {
+	Entries []string `json:"entries"`
 }
 
 func all(w http.ResponseWriter, r *http.Request) {
@@ -403,9 +394,9 @@ func all(w http.ResponseWriter, r *http.Request) {
 
 	var entries []string
 	if thing == "path" {
-		entries, err = analytics.AllPaths(db)
+		entries, err = analytics.PathsPage(db, limit, offset)
 	} else {
-		entries, err = analytics.AllHosts(db)
+		entries, err = analytics.HostsPage(db, limit, offset)
 	}
 	if err != nil {
 		log.Printf("error querying distinct entries: %v", err)
@@ -413,7 +404,7 @@ func all(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJsonResponse(w, map[string][]string{"entries": paginateEntries(entries, limit, offset)})
+	writeJsonResponse(w, entriesResponse{Entries: entries})
 }
 
 // newAdminAuthMiddleware disables the wrapped handler with 404 when adminToken is empty,
