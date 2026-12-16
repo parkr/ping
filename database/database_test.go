@@ -240,11 +240,13 @@ func TestVisitValidateAndSave(t *testing.T) {
 	}
 
 	invalidCases := []struct {
-		name  string
-		visit database.Visit
+		name    string
+		visit   database.Visit
+		wantErr string
 	}{
 		{
-			name: "oversized IP",
+			name:    "oversized IP",
+			wantErr: "ip exceeds maximum length of 45",
 			visit: database.Visit{
 				IP:        strings.Repeat("1", 46),
 				Host:      "example.org",
@@ -254,7 +256,8 @@ func TestVisitValidateAndSave(t *testing.T) {
 			},
 		},
 		{
-			name: "oversized Host",
+			name:    "oversized Host",
+			wantErr: "host exceeds maximum length of 253",
 			visit: database.Visit{
 				IP:        "127.0.0.1",
 				Host:      strings.Repeat("h", 254),
@@ -264,7 +267,8 @@ func TestVisitValidateAndSave(t *testing.T) {
 			},
 		},
 		{
-			name: "oversized Path",
+			name:    "oversized Path",
+			wantErr: "path exceeds maximum length of 2048",
 			visit: database.Visit{
 				IP:        "127.0.0.1",
 				Host:      "example.org",
@@ -274,7 +278,8 @@ func TestVisitValidateAndSave(t *testing.T) {
 			},
 		},
 		{
-			name: "oversized UserAgent",
+			name:    "oversized UserAgent",
+			wantErr: "user_agent exceeds maximum length of 512",
 			visit: database.Visit{
 				IP:        "127.0.0.1",
 				Host:      "example.org",
@@ -287,11 +292,11 @@ func TestVisitValidateAndSave(t *testing.T) {
 
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := tc.visit.Validate(); err == nil {
-				t.Errorf("%s: expected Validate() error, got nil", tc.name)
+			if err := tc.visit.Validate(); err == nil || err.Error() != tc.wantErr {
+				t.Errorf("%s: Validate() error = %v, want %q", tc.name, err, tc.wantErr)
 			}
-			if err := tc.visit.Save(db); err == nil {
-				t.Errorf("%s: expected Save() error, got nil", tc.name)
+			if err := tc.visit.Save(db); err == nil || err.Error() != tc.wantErr {
+				t.Errorf("%s: Save() error = %v, want %q", tc.name, err, tc.wantErr)
 			}
 		})
 	}
@@ -382,5 +387,222 @@ func TestConcurrentSavesAndCounts_NoBusyError(t *testing.T) {
 	}
 	if visitors != writers {
 		t.Errorf("expected %d visitors, got %d", writers, visitors)
+	}
+}
+
+func TestVisitString(t *testing.T) {
+	v := &database.Visit{
+		IP:        "192.0.2.42",
+		Host:      "blog.example.org",
+		Path:      "/posts/hello?x=1",
+		UserAgent: "TestAgent/1.0",
+		CreatedAt: "2026-12-16 20:00:00",
+	}
+	want := "<2026-12-16 20:00:00 | 192.0.2.42 requested blog.example.org/posts/hello?x=1 @ TestAgent/1.0>"
+	if got := v.String(); got != want {
+		t.Errorf("Visit.String() = %q, want %q", got, want)
+	}
+
+	empty := &database.Visit{}
+	wantEmpty := "< |  requested  @ >"
+	if got := empty.String(); got != wantEmpty {
+		t.Errorf("empty Visit.String() = %q, want %q", got, wantEmpty)
+	}
+}
+
+func assertSavedVisit(t *testing.T, db *sqlx.DB, id int, want database.Visit) {
+	t.Helper()
+	got, err := database.Get(db, id)
+	if err != nil {
+		t.Fatalf("Get(db, %d) error: %v", id, err)
+	}
+	parsedCreatedAt, err := time.Parse(time.RFC3339, got.CreatedAt)
+	if err != nil {
+		t.Fatalf("parsing CreatedAt %q as RFC3339: %v", got.CreatedAt, err)
+	}
+	got.CreatedAt = parsedCreatedAt.UTC().Format(database.SQLDateTimeFormat)
+	if got != want {
+		t.Fatalf("Get(db, %d) = %+v, want %+v", id, got, want)
+	}
+}
+
+func TestVisitSave_CloseReopenAndSwapDB(t *testing.T) {
+	var nilVisit *database.Visit
+	if err := nilVisit.Save(nil); err == nil || err.Error() != "visit must not be nil" {
+		t.Fatalf("nilVisit.Save(nil) error = %v, want %q", err, "visit must not be nil")
+	}
+
+	oversized := &database.Visit{IP: strings.Repeat("1", 46)}
+	if err := oversized.Save(nil); err == nil || err.Error() != "ip exceeds maximum length of 45" {
+		t.Fatalf("oversized.Save(nil) error = %v, want %q", err, "ip exceeds maximum length of 45")
+	}
+
+	v1 := database.Visit{
+		IP:        "192.0.2.10",
+		Host:      "one.example.org",
+		Path:      "/first",
+		UserAgent: "ua-1",
+		CreatedAt: "2026-12-16 20:01:00",
+	}
+	if err := v1.Save(nil); err == nil || err.Error() != "database must not be nil" {
+		t.Fatalf("v1.Save(nil) error = %v, want %q", err, "database must not be nil")
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "swap.sqlite3")
+	db1, err := database.Initialize(dbPath)
+	if err != nil {
+		t.Fatalf("Initialize(%q) error: %v", dbPath, err)
+	}
+
+	if err := v1.Save(db1); err != nil {
+		_ = db1.Close()
+		t.Fatalf("v1.Save(db1) error: %v", err)
+	}
+	assertSavedVisit(t, db1, 1, v1)
+
+	if err := db1.Close(); err != nil {
+		t.Fatalf("db1.Close() error: %v", err)
+	}
+	if err := v1.Save(db1); err == nil {
+		t.Fatal("expected error saving to closed db1, got nil")
+	}
+
+	db2, err := database.Initialize(dbPath)
+	if err != nil {
+		t.Fatalf("reopening db2 error: %v", err)
+	}
+	defer db2.Close()
+
+	v2 := database.Visit{
+		IP:        "192.0.2.20",
+		Host:      "two.example.org",
+		Path:      "/second",
+		UserAgent: "ua-2",
+		CreatedAt: "2026-12-16 20:02:00",
+	}
+	if err := v2.Save(db2); err != nil {
+		t.Fatalf("v2.Save(db2) error: %v", err)
+	}
+	assertSavedVisit(t, db2, 2, v2)
+
+	db3, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("InitializeForTest() error: %v", err)
+	}
+	defer db3.Close()
+
+	v3 := database.Visit{
+		IP:        "192.0.2.30",
+		Host:      "three.example.org",
+		Path:      "/third",
+		UserAgent: "ua-3",
+		CreatedAt: "2026-12-16 20:03:00",
+	}
+	if err := v3.Save(db3); err != nil {
+		t.Fatalf("v3.Save(db3) error: %v", err)
+	}
+	assertSavedVisit(t, db3, 1, v3)
+
+	// Swap back to db2 to confirm the cached prepared statement transitions cleanly between live DBs.
+	v4 := database.Visit{
+		IP:        "192.0.2.40",
+		Host:      "four.example.org",
+		Path:      "/fourth",
+		UserAgent: "ua-4",
+		CreatedAt: "2026-12-16 20:04:00",
+	}
+	if err := v4.Save(db2); err != nil {
+		t.Fatalf("v4.Save(db2) error: %v", err)
+	}
+	assertSavedVisit(t, db2, 3, v4)
+
+	// Saving to a distinct already-closed DB exercises the slow-path Prepare error without breaking cached db2.
+	closedDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("InitializeForTest() for closedDB error: %v", err)
+	}
+	if err := closedDB.Close(); err != nil {
+		t.Fatalf("closedDB.Close() error: %v", err)
+	}
+	if err := v4.Save(closedDB); err == nil {
+		t.Fatal("expected error saving to distinct closedDB, got nil")
+	}
+	if err := v4.Save(db2); err != nil {
+		t.Fatalf("v4.Save(db2) after closedDB error: %v", err)
+	}
+	assertSavedVisit(t, db2, 4, v4)
+}
+
+func TestVisitSave_ConcurrentDistinctDBs(t *testing.T) {
+	tmpDir := t.TempDir()
+	db1, err := database.Initialize(filepath.Join(tmpDir, "db1.sqlite3"))
+	if err != nil {
+		t.Fatalf("Initialize db1 error: %v", err)
+	}
+	defer db1.Close()
+
+	db2, err := database.Initialize(filepath.Join(tmpDir, "db2.sqlite3"))
+	if err != nil {
+		t.Fatalf("Initialize db2 error: %v", err)
+	}
+	defer db2.Close()
+
+	const (
+		writersPerDB = 8
+		writesEach   = 25
+	)
+
+	start := make(chan struct{})
+	errCh := make(chan error, writersPerDB*writesEach*2)
+	var wg sync.WaitGroup
+
+	launchWriters := func(dbLabel string, targetDB *sqlx.DB) {
+		for w := 0; w < writersPerDB; w++ {
+			wg.Add(1)
+			go func(workerID int) {
+				defer wg.Done()
+				<-start
+				for i := 0; i < writesEach; i++ {
+					v := &database.Visit{
+						IP:        fmt.Sprintf("192.0.2.%d", workerID+1),
+						Host:      dbLabel + ".example.org",
+						Path:      fmt.Sprintf("/%s/%d", dbLabel, i),
+						UserAgent: "concurrent-distinct-db-test",
+						CreatedAt: "2026-12-16 20:05:00",
+					}
+					if err := v.Save(targetDB); err != nil {
+						errCh <- fmt.Errorf("%s worker %d iter %d: %w", dbLabel, workerID, i, err)
+						return
+					}
+				}
+			}(w)
+		}
+	}
+
+	launchWriters("db1", db1)
+	launchWriters("db2", db2)
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Errorf("concurrent Save error: %v", err)
+	}
+
+	for _, tc := range []struct {
+		label string
+		db    *sqlx.DB
+	}{
+		{label: "db1", db: db1},
+		{label: "db2", db: db2},
+	} {
+		var count int
+		if err := tc.db.Get(&count, "SELECT COUNT(*) FROM visits WHERE host = ?;", tc.label+".example.org"); err != nil {
+			t.Fatalf("counting %s visits: %v", tc.label, err)
+		}
+		if count != writersPerDB*writesEach {
+			t.Errorf("%s: expected %d visits, got %d", tc.label, writersPerDB*writesEach, count)
+		}
 	}
 }
