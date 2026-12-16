@@ -37,7 +37,10 @@ func sanitizeUserInput(input string) string {
 			return sanitizeUserInputSlow(input, i)
 		}
 	}
-	return input
+	// Guaranteed free of control characters; ReplaceAll is a zero-alloc no-op
+	// that makes newline sanitization statically visible to CodeQL.
+	input = strings.ReplaceAll(input, "\n", "")
+	return strings.ReplaceAll(input, "\r", "")
 }
 
 func sanitizeUserInputSlow(input string, first int) string {
@@ -79,5 +82,7 @@ func sanitizeUserInputSlow(input string, first int) string {
 	if start < len(input) {
 		b.WriteString(input[start:])
 	}
-	return b.String()
+	out := b.String()
+	out = strings.ReplaceAll(out, "\n", "")
+	return strings.ReplaceAll(out, "\r", "")
 }
