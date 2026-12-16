@@ -1,12 +1,15 @@
 package jsv2
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 )
 
-const returnedJavaScript = `
+const returnedJavaScriptPrefix = `
 function logVisit(document) {
 	var httpRequest = new XMLHttpRequest();
 	httpRequest.onreadystatechange = () => {
@@ -22,24 +25,49 @@ function logVisit(document) {
 	const visitSearchParams = new URLSearchParams()
 	visitSearchParams.append('host', document.location.hostname)
 	visitSearchParams.append('path', document.location.pathname)
-	const visitURL = new URL('https://ping.parkermoo.re/submit.js')
+	const visitURL = `
+
+const returnedJavaScriptSuffix = `
 	visitURL.search = "?" + visitSearchParams.toString()
 	httpRequest.open('POST', visitURL.toString(), true);
 	httpRequest.send();
 }
 (function(){
-	document.addEventListener('readystatechange', (event) => {
-		if (document.readyState === 'complete') {
-			logVisit(document)
-		}
-	});
+	if (document.readyState === 'complete') {
+		logVisit(document)
+	} else {
+		document.addEventListener('readystatechange', (event) => {
+			if (document.readyState === 'complete') {
+				logVisit(document)
+			}
+		});
+	}
 })()
 `
 
-func Write(w http.ResponseWriter, code int) {
+func submitURLExpr(pingBaseURL string) string {
+	trimmedBaseURL := strings.TrimSpace(pingBaseURL)
+	if trimmedBaseURL != "" {
+		base := strings.TrimRight(trimmedBaseURL, "/")
+		if base != "" {
+			encodedURL, err := json.Marshal(base + "/submit.js")
+			if err == nil {
+				escapedURL := strings.ReplaceAll(string(encodedURL), "'", `\u0027`)
+				return fmt.Sprintf("new URL(%s)", escapedURL)
+			}
+		}
+	}
+	return "new URL('/submit.js', window.location.origin)"
+}
+
+func Write(w http.ResponseWriter, code int, pingBaseURL string) {
+	visitURL := submitURLExpr(pingBaseURL)
+	contentLength := len(returnedJavaScriptPrefix) + len(visitURL) + len(returnedJavaScriptSuffix)
 	w.Header().Set("Content-Type", "application/javascript")
-	w.Header().Set("Content-Length", strconv.Itoa(len(returnedJavaScript)))
+	w.Header().Set("Content-Length", strconv.Itoa(contentLength))
 	// Note: All w.Header() modifications must be made BEFORE this call.
 	w.WriteHeader(code)
-	fmt.Fprintf(w, returnedJavaScript)
+	io.WriteString(w, returnedJavaScriptPrefix)
+	io.WriteString(w, visitURL)
+	io.WriteString(w, returnedJavaScriptSuffix)
 }

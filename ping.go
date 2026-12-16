@@ -153,6 +153,7 @@ func parseReferer(referer string) (*url.URL, error) {
 
 type pingHandler struct {
 	trustedProxies []netip.Prefix
+	pingBaseURL    string
 }
 
 // ServeHTTP routes to pingv1 or pingv2 depending on the version code in the form.
@@ -160,7 +161,7 @@ func (h pingHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	version := r.FormValue("v")
 	switch version {
 	case "2":
-		pingv2(w, r)
+		pingv2(w, r, h.pingBaseURL)
 	default:
 		h.pingv1(w, r)
 	}
@@ -216,8 +217,8 @@ func recordVisit(w http.ResponseWriter, r *http.Request, host, path string, trus
 // pingv2 implements the js-based logging.
 // When a request comes in, it returns JS that will call /submit.js to capture
 // the full path of the page visited.
-func pingv2(w http.ResponseWriter, _ *http.Request) {
-	jsv2.Write(w, http.StatusOK)
+func pingv2(w http.ResponseWriter, _ *http.Request, pingBaseURL string) {
+	jsv2.Write(w, http.StatusOK, pingBaseURL)
 }
 
 func isValidHost(host string) bool {
@@ -554,7 +555,7 @@ func NewHandlerWithAdminTokenAndTrustedProxies(allowedHosts []string, pingBaseUR
 	pingMiddleware := secgpc.NewMiddleware(
 		dnt.NewMiddleware(
 			NewHostAuthMiddleware(allowedHosts,
-				pingHandler{trustedProxies: trusted})))
+				pingHandler{trustedProxies: trusted, pingBaseURL: pingBaseURL})))
 	limitedPingHandler := allowMethodsMiddleware(
 		limitBodyMiddleware(maxBodyBytes, pingMiddleware),
 		http.MethodGet,
