@@ -7,10 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/parkr/ping/analytics"
 	"github.com/parkr/ping/cors"
@@ -1586,5 +1589,297 @@ func verifyNoCorsHeaders(t *testing.T, recorder *httptest.ResponseRecorder) {
 	}
 	if actual := recorder.Header().Get(cors.CorsAccessControlAllowMethodsHeaderName); actual != "" {
 		t.Errorf("expected no %s header, got: %v", cors.CorsAccessControlAllowMethodsHeaderName, actual)
+	}
+}
+
+func TestIsValidHost_Differential(t *testing.T) {
+	referenceIsValidHost := func(host string) bool {
+		if host == "" || !utf8.ValidString(host) {
+			return false
+		}
+		for _, r := range host {
+			if r == '/' || r == '\\' || r == '?' || r == '#' || r == '@' || unicode.IsSpace(r) || unicode.IsControl(r) {
+				return false
+			}
+		}
+		u, err := url.Parse("https://" + host)
+		if err != nil {
+			return false
+		}
+		return u.User == nil && u.Host == host && u.Path == "" && u.RawQuery == "" && u.Fragment == ""
+	}
+
+	hosts := []string{
+		"",
+		"example.org",
+		"sub.example.org:8080",
+		"EXAMPLE.ORG",
+		"127.0.0.1",
+		"127.0.0.1:8080",
+		"[::1]",
+		"[::1]:8080",
+		"[fe80::1%25eth0]",
+		"[::1",
+		"[127.0.0.1]",
+		"example.org:",
+		":8080",
+		"example.org:0",
+		"example.org:notaport",
+		"example.org:80:80",
+		"user@example.org",
+		"example.org@evil.com",
+		"example.org/evil",
+		`example.org\evil`,
+		"example.org?a=1",
+		"example.org#frag",
+		"example.org evil",
+		"example.org\tevil",
+		"example.org\nevil",
+		"example.org\revil",
+		"example.org\x00",
+		"example.org\x7f",
+		"example.org\u00a0",
+		"example.org\u0085",
+		"example.org%40evil.com",
+		"example.org%2fevil",
+		"café.example.org",
+		"example.org\xff",
+		"..",
+		"-",
+		"_invalid_",
+		"[::1]/foo",
+		"[::1]\u00a0",
+	}
+
+	for _, host := range hosts {
+		got := isValidHost(host)
+		want := referenceIsValidHost(host)
+		if got != want {
+			t.Errorf("isValidHost(%q) = %v, want %v", host, got, want)
+		}
+	}
+}
+
+func TestIsValidPath_Differential(t *testing.T) {
+	referenceIsValidPath := func(path string) bool {
+		if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || len(path) > maxSubmitPathLength {
+			return false
+		}
+		for _, r := range path {
+			if unicode.IsControl(r) {
+				return false
+			}
+		}
+		return true
+	}
+
+	paths := []string{
+		"",
+		"/",
+		"//",
+		"//evil.com/x",
+		"///evil.com/x",
+		"relative",
+		"/2026/12/hello-world?utm_source=feed#top",
+		"/café/日本語",
+		"/raw\x9bbyte",
+		"/ctrl\x00path",
+		"/ctrl\npath",
+		"/ctrl\rpath",
+		"/ctrl\tpath",
+		"/ctrl\x1fpath",
+		"/ctrl\x7fpath",
+		"/c1\u0085path",
+		"/c1\u009bpath",
+		"/sep\u2028path",
+		"/\x00",
+		"/" + strings.Repeat("a", maxSubmitPathLength-1),
+		"/" + strings.Repeat("a", maxSubmitPathLength),
+	}
+
+	for _, path := range paths {
+		got := isValidPath(path)
+		want := referenceIsValidPath(path)
+		if got != want {
+			t.Errorf("isValidPath(%q) = %v, want %v", path, got, want)
+		}
+	}
+}
+
+func TestExtractClientIP_XFFEdgeCases(t *testing.T) {
+	tests := []struct {
+		name       string
+		remoteAddr string
+		xffHeaders []string
+		want       string
+	}{
+		{
+			name:       "trailing comma in XFF falls back to peer IP",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{"1.2.3.4,"},
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "leading comma with trusted rightmost falls back to peer IP",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{",127.0.0.1"},
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "empty middle entry stops traversal",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{"1.2.3.4, , 127.0.0.1"},
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "empty XFF header value falls back to peer IP",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{""},
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "earlier empty XFF header stopped by later trusted hop",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{"", "127.0.0.1"},
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "untrusted IP before trailing trusted hop across headers",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{"198.51.100.1", "127.0.0.1, ::1"},
+			want:       "198.51.100.1",
+		},
+		{
+			name:       "bare IPv4 remote addr",
+			remoteAddr: "198.51.100.10",
+			want:       "198.51.100.10",
+		},
+		{
+			name:       "bare IPv6 trusted remote addr",
+			remoteAddr: "::1",
+			xffHeaders: []string{"203.0.113.9, ::1"},
+			want:       "203.0.113.9",
+		},
+		{
+			name:       "remote addr with non-numeric port falls back via SplitHostPort",
+			remoteAddr: "127.0.0.1:notaport",
+			xffHeaders: []string{"203.0.113.9"},
+			want:       "203.0.113.9",
+		},
+		{
+			name:       "invalid remote addr preserves SplitHostPort host fallback",
+			remoteAddr: "bad-host:8080",
+			want:       "bad-host",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, "/ping", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.RemoteAddr = tc.remoteAddr
+			for _, xff := range tc.xffHeaders {
+				req.Header.Add(xForwardedForHeaderName, xff)
+			}
+
+			if got := extractClientIP(req, defaultTrustedProxies); got != tc.want {
+				t.Errorf("extractClientIP() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExtractClientIP_IPv4ExactnessAndIPv6Canonicalization(t *testing.T) {
+	tests := []struct {
+		name       string
+		remoteAddr string
+		xffHeaders []string
+		want       string
+	}{
+		{
+			name:       "direct IPv4 preserves exact canonical string",
+			remoteAddr: "198.51.100.10:54321",
+			want:       "198.51.100.10",
+		},
+		{
+			name:       "direct IPv4 with surrounding whitespace trims cleanly",
+			remoteAddr: "  198.51.100.10:54321  ",
+			want:       "198.51.100.10",
+		},
+		{
+			name:       "direct IPv4 rejects leading zeros via fallback",
+			remoteAddr: "010.0.0.1:54321",
+			want:       "010.0.0.1",
+		},
+		{
+			name:       "direct uncanonical IPv6 compresses to RFC 5952 form",
+			remoteAddr: "[2001:0db8:0000:0000:0000:0000:0000:0001]:43210",
+			want:       "2001:db8::1",
+		},
+		{
+			name:       "direct IPv6 strips zone identifier",
+			remoteAddr: "[fe80:0000::0001%eth0]:43210",
+			want:       "fe80::1",
+		},
+		{
+			name:       "direct IPv4-mapped IPv6 canonicalizes",
+			remoteAddr: "[0:0:0:0:0:ffff:192.0.2.1]:43210",
+			want:       "::ffff:192.0.2.1",
+		},
+		{
+			name:       "XFF IPv4 preserves exact canonical string",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{" 203.0.113.5 , 127.0.0.1 "},
+			want:       "203.0.113.5",
+		},
+		{
+			name:       "XFF non-canonical IPv4 with leading zeros is rejected",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{"010.0.0.1, 127.0.0.1"},
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "XFF uncanonical IPv6 compresses to RFC 5952 form",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{"2001:0db8:0000:0000::0042, 127.0.0.1"},
+			want:       "2001:db8::42",
+		},
+		{
+			name:       "XFF IPv6 strips zone identifier and canonicalizes",
+			remoteAddr: "[::1]:54321",
+			xffHeaders: []string{"fe80:0000::0002%en0, ::1"},
+			want:       "fe80::2",
+		},
+		{
+			name:       "XFF IPv4-mapped IPv6 canonicalizes",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{"0:0:0:0:0:ffff:192.0.2.9, 127.0.0.1"},
+			want:       "::ffff:192.0.2.9",
+		},
+		{
+			name:       "XFF all trusted IPv6 loopback falls back to canonicalized IPv6 peer",
+			remoteAddr: "[0:0:0:0:0:0:0:1%lo0]:54321",
+			xffHeaders: []string{"127.0.0.1, ::1"},
+			want:       "::1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, "/ping", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.RemoteAddr = tc.remoteAddr
+			for _, xff := range tc.xffHeaders {
+				req.Header.Add(xForwardedForHeaderName, xff)
+			}
+
+			if got := extractClientIP(req, defaultTrustedProxies); got != tc.want {
+				t.Errorf("extractClientIP() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

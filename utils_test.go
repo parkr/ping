@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 func TestSanitizeUserInput(t *testing.T) {
@@ -120,5 +122,64 @@ func TestSanitizeUserInput_RawCSIByte(t *testing.T) {
 	}
 	if got != "abc\ufffd[31mdef" {
 		t.Errorf("sanitizeUserInput raw 0x9b = %q, want %q", got, "abc\ufffd[31mdef")
+	}
+}
+
+func TestSanitizeUserInput_DifferentialAllRunesAndInvalidUTF8(t *testing.T) {
+	referenceSanitize := func(input string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+				return -1
+			}
+			return r
+		}, input)
+	}
+
+	var buf [16]byte
+	buf[0] = 'a'
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		n := utf8.EncodeRune(buf[1:], r)
+		buf[1+n] = 'b'
+		wrapped := string(buf[:2+n])
+		if got, want := sanitizeUserInput(wrapped), referenceSanitize(wrapped); got != want {
+			t.Fatalf("rune U+%04X wrapped mismatch: got %q, want %q", r, got, want)
+		}
+		single := string(buf[1 : 1+n])
+		if got, want := sanitizeUserInput(single), referenceSanitize(single); got != want {
+			t.Fatalf("rune U+%04X single mismatch: got %q, want %q", r, got, want)
+		}
+	}
+
+	var raw [3]byte
+	raw[0], raw[2] = 'x', 'y'
+	for b := 0; b <= 0xff; b++ {
+		raw[1] = byte(b)
+		wrapped := string(raw[:])
+		if got, want := sanitizeUserInput(wrapped), referenceSanitize(wrapped); got != want {
+			t.Fatalf("raw byte 0x%02x wrapped mismatch: got %q, want %q", b, got, want)
+		}
+		single := string(raw[1:2])
+		if got, want := sanitizeUserInput(single), referenceSanitize(single); got != want {
+			t.Fatalf("raw byte 0x%02x single mismatch: got %q, want %q", b, got, want)
+		}
+	}
+
+	trickyInputs := []string{
+		"",
+		"plain-ascii-123",
+		"\xc2",
+		"\xc2\x20",
+		"\xe0\xa0",
+		"\xe0\x80\xaf",
+		"\xed\xa0\x80",
+		"\xf0\x90\x80",
+		"\xf4\x90\x80\x80",
+		"clean-prefix\xc3\x28\r\nmore\u2028and\u2029tail\x7f",
+		"/café/\u2028日本語\x1b[0m\u2029\r\n",
+	}
+	for _, input := range trickyInputs {
+		if got, want := sanitizeUserInput(input), referenceSanitize(input); got != want {
+			t.Errorf("input %q: got %q, want %q", input, got, want)
+		}
 	}
 }

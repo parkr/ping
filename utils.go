@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 func writeJsonResponse(w http.ResponseWriter, input interface{}) {
@@ -31,10 +32,52 @@ func jsonError(w http.ResponseWriter, statusCode int, message string) {
 }
 
 func sanitizeUserInput(input string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
-			return -1
+	for i := 0; i < len(input); i++ {
+		if uint8(input[i]-0x20) >= 0x5f {
+			return sanitizeUserInputSlow(input, i)
 		}
-		return r
-	}, input)
+	}
+	return input
+}
+
+func sanitizeUserInputSlow(input string, first int) string {
+	var b strings.Builder
+	b.Grow(len(input))
+	start := 0
+	for i := first; i < len(input); {
+		c := input[i]
+		if uint8(c-0x20) < 0x5f {
+			i++
+			continue
+		}
+		if c < 0x80 {
+			if i > start {
+				b.WriteString(input[start:i])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(input[i:])
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			if i > start {
+				b.WriteString(input[start:i])
+			}
+			i += size
+			start = i
+		} else if r == utf8.RuneError && size == 1 {
+			if i > start {
+				b.WriteString(input[start:i])
+			}
+			b.WriteRune(utf8.RuneError)
+			i++
+			start = i
+		} else {
+			i += size
+		}
+	}
+	if start < len(input) {
+		b.WriteString(input[start:])
+	}
+	return b.String()
 }

@@ -3,6 +3,7 @@ package ping
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -257,4 +258,113 @@ func TestSubmitV2_SchemePreservationAndRefererValidation(t *testing.T) {
 			t.Errorf("got body %q", rec.Body.String())
 		}
 	})
+}
+
+func TestParseHTTPReferer_Differential(t *testing.T) {
+	resolveWithFastPath := func(raw string) (host, path string, ok bool) {
+		if h, p, fastOK := parseHTTPReferer(raw); fastOK {
+			return h, p, true
+		}
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Host == "" {
+			return "", "", false
+		}
+		return u.Host, u.Path, true
+	}
+
+	resolveReference := func(raw string) (host, path string, ok bool) {
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Host == "" {
+			return "", "", false
+		}
+		return u.Host, u.Path, true
+	}
+
+	cases := []string{
+		"",
+		"/",
+		"/foo",
+		"//example.org/foo",
+		"http:///foo",
+		"example.org/foo",
+		"http://example.org",
+		"https://example.org",
+		"http://example.org/",
+		"https://example.org/",
+		"https://example.org/2026/12/post",
+		"https://sub-1.example.org:8080/2026/12/post",
+		"http://127.0.0.1:8080/a/b",
+		"https://EXAMPLE.ORG/CasePath",
+		"https://example.org/post?utm_source=feed&q=hello%20world",
+		"https://example.org/post?q=%zz",
+		"https://example.org/post?a=1?b=2",
+		"https://example.org/post#section-1",
+		"https://example.org/post?a=1#section-1",
+		"https://example.org/post#%20",
+		"https://example.org/post#%zz",
+		"https://example.org/post#frag?a=%zz",
+		"https://example.org?foo=bar/baz",
+		"https://example.org#foo/bar",
+		"https://example.org?",
+		"https://example.org#",
+		"https://example.org:/path",
+		"https://example.org:",
+		"https://:8080/path",
+		"https://example.org:80:80/path",
+		"https://example.org:notaport/path",
+		"HTTP://example.org/path",
+		"HTTPS://Example.Org/Path",
+		"ftp://example.org/path",
+		"javascript://example.org/path",
+		"file:///etc/passwd",
+		"data:text/plain,hello",
+		"https://user@example.org/path",
+		"https://user:pass@example.org/path",
+		"https://@example.org/path",
+		"https://example.org@evil.com/path",
+		"http://[::1]:8080/path",
+		"http://[2001:db8::1]/",
+		"http://[::1",
+		"https://example%2eorg/path",
+		"https://%zz/path",
+		"https://example.org/foo%20bar",
+		"https://example.org/foo%2fbar",
+		"https://example.org/foo%zz",
+		`https://example.org\evil`,
+		`https://example.org/a\b`,
+		"https://example.org/a;b/c",
+		"https://example.org/a:b@c",
+		"https://example.org/a\nb",
+		"https://example.org/a\x00b",
+		"https://example.org/a\x7fb",
+		"https://example.org/\t",
+		"https://example.org/a b",
+		"https:// example.org/",
+		"https://example.org/a#\n",
+		"https://example.org/café",
+		"https://café.example.org/path",
+		"https://example.org/\xff",
+	}
+
+	for _, raw := range cases {
+		if fastHost, fastPath, fastOK := parseHTTPReferer(raw); fastOK {
+			u, err := url.Parse(raw)
+			if err != nil {
+				t.Errorf("parseHTTPReferer(%q) accepted URL that url.Parse rejected: %v", raw, err)
+				continue
+			}
+			if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Host == "" {
+				t.Errorf("parseHTTPReferer(%q) accepted invalid http/https URL: scheme=%q user=%v host=%q", raw, u.Scheme, u.User, u.Host)
+			}
+			if u.Host != fastHost || u.Path != fastPath {
+				t.Errorf("parseHTTPReferer(%q) = (%q, %q), url.Parse = (%q, %q)", raw, fastHost, fastPath, u.Host, u.Path)
+			}
+		}
+
+		gotHost, gotPath, gotOK := resolveWithFastPath(raw)
+		wantHost, wantPath, wantOK := resolveReference(raw)
+		if gotOK != wantOK || gotHost != wantHost || gotPath != wantPath {
+			t.Errorf("resolve(%q) = (%q, %q, %v), want (%q, %q, %v)", raw, gotHost, gotPath, gotOK, wantHost, wantPath, wantOK)
+		}
+	}
 }
