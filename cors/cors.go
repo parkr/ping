@@ -1,9 +1,11 @@
 package cors
 
 import (
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -14,6 +16,7 @@ const (
 func NewMiddleware(allowedHosts []string, nextHandler http.Handler) corsHandler {
 	allowedOrigins := make(map[string]string, len(allowedHosts)*2)
 	maxOriginLen := 0
+	maxOriginRunes := 0
 	hasNonASCII := false
 
 	for _, allowedHost := range allowedHosts {
@@ -41,30 +44,46 @@ func NewMiddleware(allowedHosts []string, nextHandler http.Handler) corsHandler 
 			if len(candidate) > maxOriginLen {
 				maxOriginLen = len(candidate)
 			}
-			if !hasNonASCII {
-				for i := 0; i < len(candidate); i++ {
-					if candidate[i] >= 0x80 {
-						hasNonASCII = true
-						break
-					}
+			candidateRunes := len(candidate)
+			for i := 0; i < len(candidate); i++ {
+				if candidate[i] >= utf8.RuneSelf {
+					hasNonASCII = true
+					candidateRunes = utf8.RuneCountInString(candidate)
+					break
 				}
+			}
+			if candidateRunes > maxOriginRunes {
+				maxOriginRunes = candidateRunes
 			}
 		}
 	}
 
+	maxOriginInputLen := maxOriginLen
+	if hasNonASCII {
+		// Accommodate Unicode case-conversion shrinkage: each rune in strings.ToLower(origin)
+		// consumes at most utf8.UTFMax bytes of the input Origin header.
+		if maxOriginRunes > math.MaxInt/utf8.UTFMax {
+			maxOriginInputLen = math.MaxInt
+		} else {
+			maxOriginInputLen = maxOriginRunes * utf8.UTFMax
+		}
+	}
+
 	return corsHandler{
-		allowedOrigins: allowedOrigins,
-		maxOriginLen:   maxOriginLen,
-		hasNonASCII:    hasNonASCII,
-		next:           nextHandler,
+		allowedOrigins:    allowedOrigins,
+		maxOriginLen:      maxOriginLen,
+		maxOriginInputLen: maxOriginInputLen,
+		hasNonASCII:       hasNonASCII,
+		next:              nextHandler,
 	}
 }
 
 type corsHandler struct {
-	allowedOrigins map[string]string
-	maxOriginLen   int
-	hasNonASCII    bool
-	next           http.Handler
+	allowedOrigins    map[string]string
+	maxOriginLen      int
+	maxOriginInputLen int
+	hasNonASCII       bool
+	next              http.Handler
 }
 
 // ServeHTTP adds CORS headers.
@@ -108,30 +127,31 @@ func (c corsHandler) addCORSHeaders(w http.ResponseWriter, r *http.Request) (boo
 }
 
 func (c corsHandler) allowCORSOrigin(origin string) (string, bool) {
-	if origin == "" || (!c.hasNonASCII && len(origin) > c.maxOriginLen) {
+	if origin == "" || len(origin) > c.maxOriginInputLen {
 		return "", false
 	}
 
-	if canonical, ok := c.allowedOrigins[origin]; ok {
-		return canonical, true
-	}
-
-	if c.hasNonASCII {
-		canonical, ok := c.allowedOrigins[strings.ToLower(origin)]
-		return canonical, ok
+	if len(origin) <= c.maxOriginLen {
+		if canonical, ok := c.allowedOrigins[origin]; ok {
+			return canonical, true
+		}
 	}
 
 	hasUpper := false
 	for i := 0; i < len(origin); i++ {
 		b := origin[i]
-		if b >= 0x80 {
-			return "", false
+		if b >= utf8.RuneSelf {
+			if !c.hasNonASCII {
+				return "", false
+			}
+			canonical, ok := c.allowedOrigins[strings.ToLower(origin)]
+			return canonical, ok
 		}
 		if b >= 'A' && b <= 'Z' {
 			hasUpper = true
 		}
 	}
-	if !hasUpper {
+	if !hasUpper || len(origin) > c.maxOriginLen {
 		return "", false
 	}
 

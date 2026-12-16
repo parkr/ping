@@ -349,6 +349,48 @@ func TestCORSOriginValidation_Options(t *testing.T) {
 			expectedMethod: "GET, POST",
 		},
 		{
+			name:           "mixed ascii and non-ascii allowlist allows ascii case-insensitively",
+			allowedHosts:   []string{"example.org", "café.example.org"},
+			origins:        []string{"HTTPS://EXAMPLE.ORG"},
+			expectedStatus: http.StatusNoContent,
+			expectedOrigin: "https://example.org",
+			expectedMethod: "GET, POST",
+		},
+		{
+			name:           "mixed ascii and non-ascii allowlist rejects oversized uppercase ascii origin",
+			allowedHosts:   []string{"example.org", "café.example.org"},
+			origins:        []string{"HTTPS://" + strings.Repeat("A", 500) + ".ORG"},
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "mixed ascii and non-ascii allowlist rejects moderately oversized uppercase ascii origin",
+			allowedHosts:   []string{"example.org", "café.example.org"},
+			origins:        []string{"HTTPS://" + strings.Repeat("A", 40) + ".ORG"},
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "mixed ascii and non-ascii allowlist rejects oversized uppercase non-ascii origin",
+			allowedHosts:   []string{"example.org", "café.example.org"},
+			origins:        []string{"HTTPS://CAFÉ." + strings.Repeat("A", 500) + ".ORG"},
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "non-ascii allowlist handles unicode case-conversion shrinkage from kelvin sign",
+			allowedHosts:   []string{"kkkkk.org", "café.org"},
+			origins:        []string{"HTTPS://\u212A\u212A\u212A\u212A\u212A.ORG"},
+			expectedStatus: http.StatusNoContent,
+			expectedOrigin: "https://kkkkk.org",
+			expectedMethod: "GET, POST",
+		},
+		{
+			name:           "non-ascii allowlist handles unicode case-conversion shrinkage from angstrom sign",
+			allowedHosts:   []string{"åååå.org"},
+			origins:        []string{"HTTPS://\u212B\u212B\u212B\u212B.ORG"},
+			expectedStatus: http.StatusNoContent,
+			expectedOrigin: "https://åååå.org",
+			expectedMethod: "GET, POST",
+		},
+		{
 			name:           "long allowlisted host over stack buffer size allowed case-insensitively",
 			allowedHosts:   []string{strings.Repeat("a", 260) + ".org"},
 			origins:        []string{"HTTPS://" + strings.Repeat("A", 260) + ".ORG"},
@@ -495,5 +537,25 @@ func TestNewMiddleware_RejectsMalformedAllowedHosts(t *testing.T) {
 				assertCORSHeaders(t, recorder, "", "")
 			}
 		})
+	}
+}
+
+func TestCORSOriginBound_NonASCIIAllowlist(t *testing.T) {
+	middleware := NewMiddleware([]string{"example.org", "café.example.org"}, nil)
+	if middleware.maxOriginLen != len("https://café.example.org") {
+		t.Fatalf("expected maxOriginLen %d, got: %d", len("https://café.example.org"), middleware.maxOriginLen)
+	}
+	if middleware.maxOriginInputLen <= middleware.maxOriginLen {
+		t.Fatalf("expected maxOriginInputLen (%d) > maxOriginLen (%d)", middleware.maxOriginInputLen, middleware.maxOriginLen)
+	}
+
+	oversizedASCII := "HTTPS://" + strings.Repeat("A", 500) + ".ORG"
+	oversizedNonASCII := "HTTPS://CAFÉ." + strings.Repeat("A", 500) + ".ORG"
+	mediumASCII := "HTTPS://" + strings.Repeat("A", 40) + ".ORG"
+
+	for _, origin := range []string{oversizedASCII, oversizedNonASCII, mediumASCII} {
+		if sanitized, ok := middleware.allowCORSOrigin(origin); ok || sanitized != "" {
+			t.Fatalf("expected oversized origin %q to be rejected, got (%q, %v)", origin, sanitized, ok)
+		}
 	}
 }
