@@ -133,7 +133,11 @@ func (s submitv2Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		jsv1.Error(w, http.StatusBadRequest, "missing param")
 		return
 	}
-	referer := url.URL{Host: host, Path: path}
+	scheme := "https"
+	if parsedReferer, err := url.Parse(r.Referer()); err == nil && (parsedReferer.Scheme == "http" || parsedReferer.Scheme == "https") {
+		scheme = parsedReferer.Scheme
+	}
+	referer := url.URL{Scheme: scheme, Host: host, Path: path}
 
 	req, err := http.NewRequest(http.MethodGet, "/ping.js", nil)
 	if err != nil {

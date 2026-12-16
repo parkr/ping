@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -180,5 +181,48 @@ func TestNewServerGracefulShutdown(t *testing.T) {
 
 	if err := <-serveErrCh; !errors.Is(err, http.ErrServerClosed) {
 		t.Fatalf("expected http.ErrServerClosed after Shutdown, got: %v", err)
+	}
+}
+
+func TestParseAllowedHosts(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want []string
+	}{
+		{
+			name: "empty string returns empty slice",
+			raw:  "",
+			want: []string{},
+		},
+		{
+			name: "only commas and whitespace returns empty slice",
+			raw:  " , , \t , ",
+			want: []string{},
+		},
+		{
+			name: "single host",
+			raw:  "example.org",
+			want: []string{"example.org"},
+		},
+		{
+			name: "trims whitespace, lowercases, preserves port, and drops empties",
+			raw:  " example.org , , Sub.Example.COM:8443 ",
+			want: []string{"example.org", "sub.example.com:8443"},
+		},
+		{
+			name: "multiple mixed-case hosts with trailing comma",
+			raw:  "Foo.Example.ORG,BAR.example.org,",
+			want: []string{"foo.example.org", "bar.example.org"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseAllowedHosts(tc.raw)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("parseAllowedHosts(%q) = %#v, want %#v", tc.raw, got, tc.want)
+			}
+		})
 	}
 }

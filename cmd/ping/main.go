@@ -48,7 +48,10 @@ func main() {
 		log.Fatalf("error opening database %q: %v", os.Getenv("PING_DB"), err)
 	}
 
-	allowedHosts := strings.Split(hostAllowlist, ",")
+	allowedHosts := parseAllowedHosts(hostAllowlist)
+	if len(allowedHosts) == 0 {
+		log.Println("WARNING: allowed hosts list is empty (-hosts); all referer-authenticated requests will be rejected")
+	}
 	log.Printf("allowing the following hosts: %v", allowedHosts)
 
 	log.Printf("base url: %q", pingBaseURL)
@@ -88,4 +91,16 @@ func main() {
 	if err := ping.Close(); err != nil {
 		log.Printf("error closing database: %v", err)
 	}
+}
+
+func parseAllowedHosts(raw string) []string {
+	hosts := make([]string, 0)
+	for _, entry := range strings.Split(raw, ",") {
+		host := strings.ToLower(strings.TrimSpace(entry))
+		if host == "" {
+			continue
+		}
+		hosts = append(hosts, host)
+	}
+	return hosts
 }
