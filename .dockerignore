@@ -1,0 +1,11 @@
+.git
+.github
+*.sqlite3
+data/
+docs/
+nix/
+flake.*
+script/
+result
+README.md
+History.markdown

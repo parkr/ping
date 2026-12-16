@@ -1,12 +1,23 @@
-FROM golang:1.27-bookworm as builder
+FROM golang:1.27-bookworm AS builder
 WORKDIR /workspace
-EXPOSE 3306
-COPY . .
-RUN go version
-RUN go install github.com/parkr/ping/... && ls -l /go/bin/ping && ls -l /go/bin/ping-healthcheck
 
-FROM debian:bookworm-slim
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN set -eu; \
+    mkdir -p /out; \
+    for cmd in ping ping-healthcheck; do \
+      CGO_ENABLED=1 go build -trimpath \
+        -tags 'netgo osusergo sqlite_omit_load_extension' \
+        -ldflags '-s -w -linkmode external -extldflags "-static"' \
+        -o "/out/${cmd}" "./cmd/${cmd}"; \
+    done
+
+FROM gcr.io/distroless/static-debian12:nonroot
+USER 65532:65532
+EXPOSE 8000
+COPY --from=builder /out/ping /out/ping-healthcheck /go/bin/
 HEALTHCHECK --start-period=1s --interval=30s --timeout=5s --retries=1 \
   CMD [ "/go/bin/ping-healthcheck" ]
-COPY --from=builder /go/bin/* /go/bin/
 ENTRYPOINT [ "/go/bin/ping" ]
