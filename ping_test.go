@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -353,6 +354,14 @@ func TestStats_Success(t *testing.T) {
 
 	assertStatusCode(t, recorder, http.StatusOK)
 	verifyCorsHeaders(t, recorder, pingBaseURL)
+
+	if contentType := recorder.Result().Header.Get("Content-Type"); contentType != "application/javascript; charset=utf-8" {
+		t.Errorf("expected Content-Type %q, got %q", "application/javascript; charset=utf-8", contentType)
+	}
+	expectedContentLength := strconv.Itoa(recorder.Body.Len())
+	if contentLength := recorder.Result().Header.Get("Content-Length"); contentLength != expectedContentLength {
+		t.Errorf("expected Content-Length %q, got %q", expectedContentLength, contentLength)
+	}
 
 	allExpectedBodyContents := []string{
 		"fetchPingStats",
