@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"mime"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -18,13 +20,26 @@ import (
 	"github.com/parkr/ping/secgpc"
 )
 
-const xForwardedForHeaderName = "X-Forwarded-For"
+const (
+	xForwardedForHeaderName = "X-Forwarded-For"
+	maxBodyBytes            = 16 << 10
+)
 
 var db *sqlx.DB
 
 func Initialize(connection string) error {
 	var err error
 	db, err = database.Initialize(connection)
+	return err
+}
+
+// Close closes the underlying database connection if open.
+func Close() error {
+	if db == nil {
+		return nil
+	}
+	err := db.Close()
+	db = nil
 	return err
 }
 
@@ -70,6 +85,11 @@ func pingv1(w http.ResponseWriter, r *http.Request) {
 	if userAgent == "" {
 		log.Println("empty user-agent")
 		jsv1.Error(w, http.StatusBadRequest, "empty user-agent")
+		return
+	}
+
+	if db == nil {
+		jsv1.Error(w, http.StatusServiceUnavailable, "database unavailable")
 		return
 	}
 
@@ -143,6 +163,11 @@ func counts(w http.ResponseWriter, r *http.Request) {
 	if host == "" || path == "" {
 		jsonError(w, http.StatusBadRequest, "missing param")
 	} else {
+		if db == nil {
+			jsonError(w, http.StatusServiceUnavailable, "database unavailable")
+			return
+		}
+
 		views, err = analytics.ViewsForHostPath(db, host, path)
 		if err != nil {
 			jsonError(w, http.StatusInternalServerError, err.Error())
@@ -166,6 +191,11 @@ func all(w http.ResponseWriter, r *http.Request) {
 	thing := r.FormValue("type")
 
 	if thing == "path" || thing == "host" {
+		if db == nil {
+			jsonError(w, http.StatusServiceUnavailable, "database unavailable")
+			return
+		}
+
 		entries, err := analytics.ListDistinctColumn(db, thing)
 
 		if err != nil {
@@ -202,24 +232,92 @@ func health(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, "healthy")
 }
 
+// limitBodyMiddleware rejects multipart/form-data payloads (avoiding disk spills
+// from ParseMultipartForm) and caps request bodies at maxBytes.
+func limitBodyMiddleware(maxBytes int64, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ct := r.Header.Get("Content-Type"); ct != "" {
+			mediaType, _, err := mime.ParseMediaType(ct)
+			rawType, _, _ := strings.Cut(ct, ";")
+			if (err == nil && mediaType == "multipart/form-data") ||
+				strings.EqualFold(strings.TrimSpace(rawType), "multipart/form-data") {
+				http.Error(w, http.StatusText(http.StatusUnsupportedMediaType), http.StatusUnsupportedMediaType)
+				return
+			}
+		}
+
+		if r.ContentLength > maxBytes {
+			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+			return
+		}
+
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+		}
+
+		if err := r.ParseForm(); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+				return
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+// allowMethodsMiddleware restricts requests to the listed HTTP methods and
+// responds with 405 Method Not Allowed and an Allow header otherwise.
+func allowMethodsMiddleware(next http.Handler, methods ...string) http.Handler {
+	allowed := make(map[string]bool, len(methods))
+	for _, method := range methods {
+		allowed[method] = true
+	}
+	allowHeader := strings.Join(methods, ", ")
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !allowed[r.Method] {
+			w.Header().Set("Allow", allowHeader)
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func NewHandler(allowedHosts []string, pingBaseURL string) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/_health", health)
+	mux.Handle("/_health", allowMethodsMiddleware(http.HandlerFunc(health), http.MethodGet, http.MethodHead))
 	pingHandler := secgpc.NewMiddleware(
 		dnt.NewMiddleware(
 			NewHostAuthMiddleware(allowedHosts,
 				http.HandlerFunc(ping))))
-	mux.Handle("/ping", pingHandler)
-	mux.Handle("/ping.js", pingHandler)
+	limitedPingHandler := allowMethodsMiddleware(
+		limitBodyMiddleware(maxBodyBytes, pingHandler),
+		http.MethodGet,
+	)
+	mux.Handle("/ping", limitedPingHandler)
+	mux.Handle("/ping.js", limitedPingHandler)
 	submitHandler := cors.NewMiddleware(allowedHosts,
-		secgpc.NewMiddleware(
-			dnt.NewMiddleware(
-				NewHostAuthMiddleware(allowedHosts,
-					submitv2Handler{pingHandler}))))
+		allowMethodsMiddleware(
+			limitBodyMiddleware(maxBodyBytes,
+				secgpc.NewMiddleware(
+					dnt.NewMiddleware(
+						NewHostAuthMiddleware(allowedHosts,
+							submitv2Handler{pingHandler})))),
+			http.MethodPost))
 	mux.Handle("/submit", submitHandler)
 	mux.Handle("/submit.js", submitHandler)
-	mux.Handle("/counts", cors.NewMiddleware(allowedHosts, http.HandlerFunc(counts)))
-	mux.Handle("/all", cors.NewMiddleware(allowedHosts, http.HandlerFunc(all)))
-	mux.Handle("/stats.js", cors.NewMiddleware(allowedHosts, statsHandler{pingBaseURL}))
+	mux.Handle("/counts", cors.NewMiddleware(allowedHosts,
+		allowMethodsMiddleware(
+			limitBodyMiddleware(maxBodyBytes, http.HandlerFunc(counts)),
+			http.MethodGet, http.MethodPost)))
+	mux.Handle("/all", cors.NewMiddleware(allowedHosts,
+		allowMethodsMiddleware(
+			limitBodyMiddleware(maxBodyBytes, http.HandlerFunc(all)),
+			http.MethodGet, http.MethodPost)))
+	mux.Handle("/stats.js", cors.NewMiddleware(allowedHosts,
+		allowMethodsMiddleware(statsHandler{pingBaseURL}, http.MethodGet, http.MethodHead)))
 	return mux
 }

@@ -2,6 +2,7 @@ package ping
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -417,4 +418,274 @@ func verifyCorsHeaders(t *testing.T, recorder *httptest.ResponseRecorder, origin
 	if actual != expectedAllowedMethods {
 		t.Errorf("expected %s: %v, got: %v", cors.CorsAccessControlAllowMethodsHeaderName, expectedAllowedMethods, actual)
 	}
+}
+
+func TestClose(t *testing.T) {
+	origDB := db
+	defer func() { db = origDB }()
+
+	testDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("unexpected error initializing database: %v", err)
+	}
+	db = testDB
+
+	if err := Close(); err != nil {
+		t.Fatalf("expected Close() to succeed, got: %v", err)
+	}
+	if db != nil {
+		t.Fatalf("expected db to be nil after Close()")
+	}
+	if err := Close(); err != nil {
+		t.Fatalf("expected idempotent Close() on nil db to succeed, got: %v", err)
+	}
+}
+
+func TestNilDBReturnsServiceUnavailable(t *testing.T) {
+	origDB := db
+	db = nil
+	defer func() { db = origDB }()
+
+	handler := NewHandler([]string{"example.org"}, "")
+
+	t.Run("ping", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, "/ping", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Referer", "http://example.org/root")
+		req.Header.Set("User-Agent", "go test client")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		assertStatusCode(t, rec, http.StatusServiceUnavailable)
+		expected := `(function(){console.error("database unavailable")})();`
+		if rec.Body.String() != expected {
+			t.Errorf("got body %q want %q", rec.Body.String(), expected)
+		}
+	})
+
+	t.Run("submit.js", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, "/submit.js", strings.NewReader("host=example.org&path=/root"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Referer", "https://example.org/")
+		req.Header.Set("User-Agent", "go test client")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		assertStatusCode(t, rec, http.StatusServiceUnavailable)
+		expected := `(function(){console.error("database unavailable")})();`
+		if rec.Body.String() != expected {
+			t.Errorf("got body %q want %q", rec.Body.String(), expected)
+		}
+	})
+
+	t.Run("counts", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, "/counts", strings.NewReader("host=example.org&path=/root"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		assertStatusCode(t, rec, http.StatusServiceUnavailable)
+		expected := `{"error":"database unavailable"}` + "\n"
+		if rec.Body.String() != expected {
+			t.Errorf("got body %q want %q", rec.Body.String(), expected)
+		}
+	})
+
+	t.Run("all", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, "/all", strings.NewReader("type=host"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		assertStatusCode(t, rec, http.StatusServiceUnavailable)
+		expected := `{"error":"database unavailable"}` + "\n"
+		if rec.Body.String() != expected {
+			t.Errorf("got body %q want %q", rec.Body.String(), expected)
+		}
+	})
+}
+
+func TestMethodNotAllowed(t *testing.T) {
+	origDB := db
+	testDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("unexpected error initializing database: %v", err)
+	}
+	db = testDB
+	defer func() {
+		_ = testDB.Close()
+		db = origDB
+	}()
+
+	handler := NewHandler([]string{"example.org"}, "http://ping.mywebsite.com")
+
+	tests := []struct {
+		name       string
+		method     string
+		target     string
+		wantStatus int
+		wantAllow  string
+	}{
+		{"HEAD /ping.js", http.MethodHead, "/ping.js", http.StatusMethodNotAllowed, "GET"},
+		{"HEAD /ping", http.MethodHead, "/ping", http.StatusMethodNotAllowed, "GET"},
+		{"POST /ping", http.MethodPost, "/ping", http.StatusMethodNotAllowed, "GET"},
+		{"GET /submit.js", http.MethodGet, "/submit.js?host=example.org&path=/blocked", http.StatusMethodNotAllowed, "POST"},
+		{"HEAD /submit", http.MethodHead, "/submit", http.StatusMethodNotAllowed, "POST"},
+		{"PUT /counts", http.MethodPut, "/counts", http.StatusMethodNotAllowed, "GET, POST"},
+		{"DELETE /all", http.MethodDelete, "/all", http.StatusMethodNotAllowed, "GET, POST"},
+		{"POST /_health", http.MethodPost, "/_health", http.StatusMethodNotAllowed, "GET, HEAD"},
+		{"HEAD /_health", http.MethodHead, "/_health", http.StatusOK, ""},
+		{"POST /stats.js", http.MethodPost, "/stats.js", http.StatusMethodNotAllowed, "GET, HEAD"},
+		{"HEAD /stats.js", http.MethodHead, "/stats.js", http.StatusOK, ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, tc.target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Referer", "https://example.org/blocked")
+			req.Header.Set("User-Agent", "go test client")
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			assertStatusCode(t, rec, tc.wantStatus)
+			if tc.wantAllow != "" {
+				if got := rec.Header().Get("Allow"); got != tc.wantAllow {
+					t.Errorf("expected Allow header %q, got %q", tc.wantAllow, got)
+				}
+			}
+		})
+	}
+
+	views, err := analytics.ViewsForHostPath(db, "example.org", "/blocked")
+	if err != nil {
+		t.Fatalf("error querying views: %v", err)
+	}
+	if views != 0 {
+		t.Errorf("expected 0 visits recorded after 405 responses, got %d", views)
+	}
+}
+
+func TestBodyLimitsAndMultipartRejection(t *testing.T) {
+	origDB := db
+	testDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("unexpected error initializing database: %v", err)
+	}
+	db = testDB
+	defer func() {
+		_ = testDB.Close()
+		db = origDB
+	}()
+
+	handler := NewHandler([]string{"example.org"}, "")
+
+	t.Run("oversized body with Content-Length returns 413 on /counts", func(t *testing.T) {
+		body := "host=example.org&path=/" + strings.Repeat("a", maxBodyBytes)
+		req, err := http.NewRequest(http.MethodPost, "/counts", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assertStatusCode(t, rec, http.StatusRequestEntityTooLarge)
+	})
+
+	t.Run("oversized chunked body without Content-Length returns 413 on /counts", func(t *testing.T) {
+		body := "host=example.org&path=/" + strings.Repeat("a", maxBodyBytes)
+		req, err := http.NewRequest(http.MethodPost, "/counts", io.NopCloser(strings.NewReader(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assertStatusCode(t, rec, http.StatusRequestEntityTooLarge)
+	})
+
+	t.Run("exact maxBodyBytes body is allowed on /counts", func(t *testing.T) {
+		prefix := "host=example.org&path=/"
+		body := prefix + strings.Repeat("a", maxBodyBytes-len(prefix))
+		req, err := http.NewRequest(http.MethodPost, "/counts", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assertStatusCode(t, rec, http.StatusOK)
+	})
+
+	t.Run("oversized body returns 413 on /all", func(t *testing.T) {
+		body := "type=host&extra=" + strings.Repeat("a", maxBodyBytes)
+		req, err := http.NewRequest(http.MethodPost, "/all", io.NopCloser(strings.NewReader(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assertStatusCode(t, rec, http.StatusRequestEntityTooLarge)
+	})
+
+	t.Run("multipart/form-data returns 415 on /counts", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, "/counts", strings.NewReader("--abc\r\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assertStatusCode(t, rec, http.StatusUnsupportedMediaType)
+	})
+
+	t.Run("multipart/form-data case-insensitive returns 415 on /all", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, "/all", strings.NewReader("--abc\r\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "MULTIPART/FORM-DATA; boundary=abc")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assertStatusCode(t, rec, http.StatusUnsupportedMediaType)
+	})
+
+	t.Run("multipart/form-data returns 415 on /ping", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, "/ping", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+		req.Header.Set("Referer", "http://example.org/root")
+		req.Header.Set("User-Agent", "go test client")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assertStatusCode(t, rec, http.StatusUnsupportedMediaType)
+	})
 }
