@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -474,4 +475,99 @@ func TestSubmitV2_OptionsPreflightStillAllowed(t *testing.T) {
 
 	assertStatusCode(t, rec, http.StatusNoContent)
 	verifyCorsHeaders(t, rec, "https://example.org")
+}
+
+func TestSubmitV2_ClientIPExtraction(t *testing.T) {
+	origDB := db
+	defer func() { db = origDB }()
+
+	tests := []struct {
+		name           string
+		customTrusted  bool
+		trustedProxies []netip.Prefix
+		remoteAddr     string
+		xffHeaders     []string
+		wantIP         string
+	}{
+		{
+			name:       "direct untrusted client ignores X-Forwarded-For and strips port",
+			remoteAddr: "198.51.100.10:54321",
+			xffHeaders: []string{"1.2.3.4"},
+			wantIP:     "198.51.100.10",
+		},
+		{
+			name:       "trusted loopback proxy uses rightmost untrusted IP",
+			remoteAddr: "127.0.0.1:12324",
+			xffHeaders: []string{"9.9.9.9, 203.0.113.5, 127.0.0.1"},
+			wantIP:     "203.0.113.5",
+		},
+		{
+			name:       "trusted loopback proxy preserves multiple X-Forwarded-For headers",
+			remoteAddr: "127.0.0.1:12324",
+			xffHeaders: []string{"9.9.9.9", "203.0.113.8, 127.0.0.1"},
+			wantIP:     "203.0.113.8",
+		},
+		{
+			name:       "trusted loopback proxy with malformed X-Forwarded-For falls back to peer IP",
+			remoteAddr: "127.0.0.1:12324",
+			xffHeaders: []string{"not-an-ip"},
+			wantIP:     "127.0.0.1",
+		},
+		{
+			name:       "IPv6 remote address strips port",
+			remoteAddr: "[2001:db8::1]:43210",
+			wantIP:     "2001:db8::1",
+		},
+		{
+			name:           "empty trusted proxies ignores X-Forwarded-For even from loopback",
+			customTrusted:  true,
+			trustedProxies: nil,
+			remoteAddr:     "127.0.0.1:12324",
+			xffHeaders:     []string{"100.0.12.0"},
+			wantIP:         "127.0.0.1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			testDB, err := database.InitializeForTest()
+			if err != nil {
+				t.Fatalf("unexpected error initializing database: %+v", err)
+			}
+			defer testDB.Close()
+			db = testDB
+
+			request, err := http.NewRequest("POST", "/submit.js", strings.NewReader("host=example.org&path=/TestSubmitV2_Success"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			request.Header.Set("User-Agent", "go test client")
+			request.Header.Set("Referer", "https://example.org/")
+			request.RemoteAddr = tc.remoteAddr
+			for _, xff := range tc.xffHeaders {
+				request.Header.Add(xForwardedForHeaderName, xff)
+			}
+
+			var handler http.Handler
+			if tc.customTrusted {
+				handler = NewHandlerWithTrustedProxies([]string{"example.org"}, "", tc.trustedProxies)
+			} else {
+				handler = NewHandler([]string{"example.org"}, "")
+			}
+
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, request)
+			assertStatusCode(t, recorder, http.StatusCreated)
+			verifyCorsHeaders(t, recorder, "https://example.org")
+
+			visit, err := database.Get(db, 1)
+			if err != nil {
+				t.Fatalf("expected no error getting visit from db, got: %v", err)
+			}
+			if visit.IP != tc.wantIP {
+				t.Errorf("visit.IP = %q, want %q", visit.IP, tc.wantIP)
+			}
+		})
+	}
 }

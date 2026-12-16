@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -398,6 +400,207 @@ func TestHealth_DB(t *testing.T) {
 	handler.ServeHTTP(recorder, request)
 
 	assertStatusCode(t, recorder, http.StatusOK)
+}
+
+func TestParseTrustedProxies(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    []netip.Prefix
+		wantErr bool
+	}{
+		{
+			name: "empty string returns nil",
+			raw:  "",
+			want: nil,
+		},
+		{
+			name: "whitespace and commas only returns nil",
+			raw:  "  ,  ",
+			want: nil,
+		},
+		{
+			name: "default loopbacks",
+			raw:  "127.0.0.1/32,::1/128",
+			want: []netip.Prefix{
+				netip.MustParsePrefix("127.0.0.1/32"),
+				netip.MustParsePrefix("::1/128"),
+			},
+		},
+		{
+			name: "mixed single IPs and CIDRs with spaces",
+			raw:  " 10.0.0.0/8 , 192.0.2.1 , 2001:db8::/32 ",
+			want: []netip.Prefix{
+				netip.MustParsePrefix("10.0.0.0/8"),
+				netip.MustParsePrefix("192.0.2.1/32"),
+				netip.MustParsePrefix("2001:db8::/32"),
+			},
+		},
+		{
+			name:    "invalid CIDR returns error",
+			raw:     "127.0.0.1/33",
+			wantErr: true,
+		},
+		{
+			name:    "invalid IP returns error",
+			raw:     "not-an-ip",
+			wantErr: true,
+		},
+		{
+			name:    "valid then invalid returns error",
+			raw:     "127.0.0.1, bad-cidr/24",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseTrustedProxies(tc.raw)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ParseTrustedProxies(%q) error = %v, wantErr %v", tc.raw, err, tc.wantErr)
+			}
+			if !tc.wantErr && !slices.Equal(got, tc.want) {
+				t.Errorf("ParseTrustedProxies(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPing_ClientIPExtraction(t *testing.T) {
+	origDB := db
+	defer func() { db = origDB }()
+
+	tests := []struct {
+		name           string
+		customTrusted  bool
+		trustedProxies []netip.Prefix
+		remoteAddr     string
+		xffHeaders     []string
+		wantIP         string
+	}{
+		{
+			name:       "direct untrusted client ignores X-Forwarded-For and strips port",
+			remoteAddr: "198.51.100.10:54321",
+			xffHeaders: []string{"1.2.3.4"},
+			wantIP:     "198.51.100.10",
+		},
+		{
+			name:       "trusted loopback proxy uses rightmost untrusted IP",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{"9.9.9.9, 203.0.113.5, 127.0.0.1"},
+			wantIP:     "203.0.113.5",
+		},
+		{
+			name:       "trusted IPv6 loopback proxy uses rightmost untrusted IP",
+			remoteAddr: "[::1]:54321",
+			xffHeaders: []string{"9.9.9.9, 2001:db8::42, ::1"},
+			wantIP:     "2001:db8::42",
+		},
+		{
+			name:       "trusted proxy walks multiple X-Forwarded-For headers right to left",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{"9.9.9.9", "203.0.113.8, 127.0.0.1"},
+			wantIP:     "203.0.113.8",
+		},
+		{
+			name:       "trusted proxy with malformed X-Forwarded-For falls back to peer IP",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{"not-an-ip"},
+			wantIP:     "127.0.0.1",
+		},
+		{
+			name:       "trusted proxy stops at malformed X-Forwarded-For entry",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{"1.2.3.4, not-an-ip"},
+			wantIP:     "127.0.0.1",
+		},
+		{
+			name:       "trusted proxy with only trusted X-Forwarded-For hops falls back to peer IP",
+			remoteAddr: "127.0.0.1:54321",
+			xffHeaders: []string{"127.0.0.1, ::1"},
+			wantIP:     "127.0.0.1",
+		},
+		{
+			name:       "IPv6 remote address strips port",
+			remoteAddr: "[2001:db8::1]:43210",
+			xffHeaders: []string{"1.2.3.4"},
+			wantIP:     "2001:db8::1",
+		},
+		{
+			name:       "IPv6 remote address strips zone and port",
+			remoteAddr: "[fe80::1%eth0]:43210",
+			wantIP:     "fe80::1",
+		},
+		{
+			name:       "trusted proxy strips IPv6 zone in X-Forwarded-For",
+			remoteAddr: "[::1]:54321",
+			xffHeaders: []string{"2001:db8::2%eth0, ::1"},
+			wantIP:     "2001:db8::2",
+		},
+		{
+			name:           "empty trusted proxies ignores X-Forwarded-For even from loopback",
+			customTrusted:  true,
+			trustedProxies: nil,
+			remoteAddr:     "127.0.0.1:54321",
+			xffHeaders:     []string{"1.2.3.4"},
+			wantIP:         "127.0.0.1",
+		},
+		{
+			name:           "custom CIDR trusted proxy trusts proxy range",
+			customTrusted:  true,
+			trustedProxies: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+			remoteAddr:     "10.1.2.3:8080",
+			xffHeaders:     []string{"198.51.100.7, 10.9.8.7"},
+			wantIP:         "198.51.100.7",
+		},
+		{
+			name:       "empty remote address ignores X-Forwarded-For",
+			remoteAddr: "",
+			xffHeaders: []string{"1.2.3.4"},
+			wantIP:     "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			testDB, err := database.InitializeForTest()
+			if err != nil {
+				t.Fatalf("unexpected error initializing database: %+v", err)
+			}
+			defer testDB.Close()
+			db = testDB
+
+			request, err := http.NewRequest("GET", "/ping", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("Referer", "http://example.org/root")
+			request.Header.Set("User-Agent", "go test client")
+			request.RemoteAddr = tc.remoteAddr
+			for _, xff := range tc.xffHeaders {
+				request.Header.Add(xForwardedForHeaderName, xff)
+			}
+
+			var handler http.Handler
+			if tc.customTrusted {
+				handler = NewHandlerWithTrustedProxies([]string{"example.org"}, "", tc.trustedProxies)
+			} else {
+				handler = NewHandler([]string{"example.org"}, "")
+			}
+
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, request)
+			assertStatusCode(t, recorder, http.StatusCreated)
+
+			visit, err := database.Get(db, 1)
+			if err != nil {
+				t.Fatalf("expected no error getting visit from db, got: %v", err)
+			}
+			if visit.IP != tc.wantIP {
+				t.Errorf("visit.IP = %q, want %q", visit.IP, tc.wantIP)
+			}
+		})
+	}
 }
 
 func assertStatusCode(t *testing.T, recorder *httptest.ResponseRecorder, expectedCode int) {
