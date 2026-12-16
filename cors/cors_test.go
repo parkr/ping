@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -267,6 +268,136 @@ func TestCORSOriginValidation_Options(t *testing.T) {
 			origins:        []string{"https://example.org", "https://evil.org"},
 			expectedStatus: http.StatusForbidden,
 		},
+		{
+			name:           "explicit empty origin header treated as absent",
+			allowedHosts:   []string{"example.org"},
+			origins:        []string{""},
+			expectedStatus: http.StatusNoContent,
+		},
+		{
+			name:           "port 8443 allowed with http scheme and mixed case",
+			allowedHosts:   []string{"Example.ORG:8443"},
+			origins:        []string{"HTTP://EXAMPLE.ORG:8443"},
+			expectedStatus: http.StatusNoContent,
+			expectedOrigin: "http://example.org:8443",
+			expectedMethod: "GET, POST",
+		},
+		{
+			name:           "ipv6 localhost with port allowed",
+			allowedHosts:   []string{"[::1]:8080"},
+			origins:        []string{"https://[::1]:8080"},
+			expectedStatus: http.StatusNoContent,
+			expectedOrigin: "https://[::1]:8080",
+			expectedMethod: "GET, POST",
+		},
+		{
+			name:           "ipv6 uppercase hex normalized",
+			allowedHosts:   []string{"[2001:DB8::1]:8080"},
+			origins:        []string{"HTTPS://[2001:DB8::1]:8080"},
+			expectedStatus: http.StatusNoContent,
+			expectedOrigin: "https://[2001:db8::1]:8080",
+			expectedMethod: "GET, POST",
+		},
+		{
+			name:           "ipv6 host port mismatch rejected",
+			allowedHosts:   []string{"[::1]:8080"},
+			origins:        []string{"https://[::1]:9090"},
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "oversized disallowed origin with path rejected",
+			allowedHosts:   []string{"example.org"},
+			origins:        []string{"https://example.org/" + strings.Repeat("a", 500)},
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "oversized disallowed subdomain rejected",
+			allowedHosts:   []string{"example.org"},
+			origins:        []string{"https://" + strings.Repeat("a", 500) + ".example.org"},
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "percent-encoded host rejected",
+			allowedHosts:   []string{"example.org"},
+			origins:        []string{"https://example%2eorg"},
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "percent-encoded uppercase host rejected",
+			allowedHosts:   []string{"example.org"},
+			origins:        []string{"https://EXAMPLE%2EORG"},
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "non-ascii origin rejected for ascii allowlist",
+			allowedHosts:   []string{"example.org"},
+			origins:        []string{"https://ex\u212Aample.org"},
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "short non-ascii origin rejected for ascii allowlist",
+			allowedHosts:   []string{"example.org"},
+			origins:        []string{"https://café.org"},
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "non-ascii allowlisted host works case-insensitively",
+			allowedHosts:   []string{"café.example.org"},
+			origins:        []string{"HTTPS://CAFÉ.EXAMPLE.ORG"},
+			expectedStatus: http.StatusNoContent,
+			expectedOrigin: "https://café.example.org",
+			expectedMethod: "GET, POST",
+		},
+		{
+			name:           "mixed ascii and non-ascii allowlist allows ascii case-insensitively",
+			allowedHosts:   []string{"example.org", "café.example.org"},
+			origins:        []string{"HTTPS://EXAMPLE.ORG"},
+			expectedStatus: http.StatusNoContent,
+			expectedOrigin: "https://example.org",
+			expectedMethod: "GET, POST",
+		},
+		{
+			name:           "mixed ascii and non-ascii allowlist rejects oversized uppercase ascii origin",
+			allowedHosts:   []string{"example.org", "café.example.org"},
+			origins:        []string{"HTTPS://" + strings.Repeat("A", 500) + ".ORG"},
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "mixed ascii and non-ascii allowlist rejects moderately oversized uppercase ascii origin",
+			allowedHosts:   []string{"example.org", "café.example.org"},
+			origins:        []string{"HTTPS://" + strings.Repeat("A", 40) + ".ORG"},
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "mixed ascii and non-ascii allowlist rejects oversized uppercase non-ascii origin",
+			allowedHosts:   []string{"example.org", "café.example.org"},
+			origins:        []string{"HTTPS://CAFÉ." + strings.Repeat("A", 500) + ".ORG"},
+			expectedStatus: http.StatusForbidden,
+		},
+		{
+			name:           "non-ascii allowlist handles unicode case-conversion shrinkage from kelvin sign",
+			allowedHosts:   []string{"kkkkk.org", "café.org"},
+			origins:        []string{"HTTPS://\u212A\u212A\u212A\u212A\u212A.ORG"},
+			expectedStatus: http.StatusNoContent,
+			expectedOrigin: "https://kkkkk.org",
+			expectedMethod: "GET, POST",
+		},
+		{
+			name:           "non-ascii allowlist handles unicode case-conversion shrinkage from angstrom sign",
+			allowedHosts:   []string{"åååå.org"},
+			origins:        []string{"HTTPS://\u212B\u212B\u212B\u212B.ORG"},
+			expectedStatus: http.StatusNoContent,
+			expectedOrigin: "https://åååå.org",
+			expectedMethod: "GET, POST",
+		},
+		{
+			name:           "long allowlisted host over stack buffer size allowed case-insensitively",
+			allowedHosts:   []string{strings.Repeat("a", 260) + ".org"},
+			origins:        []string{"HTTPS://" + strings.Repeat("A", 260) + ".ORG"},
+			expectedStatus: http.StatusNoContent,
+			expectedOrigin: "https://" + strings.Repeat("a", 260) + ".org",
+			expectedMethod: "GET, POST",
+		},
 	}
 
 	for _, tc := range tests {
@@ -362,5 +493,69 @@ func TestCORSNonOptionsRequests(t *testing.T) {
 			}
 			assertCORSHeaders(t, recorder, tc.expectedOrigin, tc.expectedMethod)
 		})
+	}
+}
+
+func TestNewMiddleware_RejectsMalformedAllowedHosts(t *testing.T) {
+	malformedHosts := []string{
+		"",
+		"   ",
+		"example.org/foo",
+		"user@example.org",
+		"user:pass@example.org",
+		"example.org#frag",
+		"example.org#",
+		"example.org?q=1",
+		"example.org?",
+		"https://example.org",
+		"http://example.org",
+		"example%2eorg",
+		"ex ample.org",
+	}
+
+	for _, host := range malformedHosts {
+		t.Run(host, func(t *testing.T) {
+			middleware := NewMiddleware([]string{host}, nil)
+			if len(middleware.allowedOrigins) != 0 {
+				t.Fatalf("expected allowedOrigins to be empty for malformed host %q, got: %v", host, middleware.allowedOrigins)
+			}
+
+			for _, origin := range []string{"https://example.org", "https://" + host} {
+				recorder := httptest.NewRecorder()
+				request, err := http.NewRequest(http.MethodOptions, "/foo", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request.Header.Set("Origin", origin)
+
+				middleware.ServeHTTP(recorder, request)
+
+				if recorder.Code != http.StatusForbidden {
+					t.Errorf("origin %q: expected status %d, got: %d", origin, http.StatusForbidden, recorder.Code)
+				}
+				assertVaryOrigin(t, recorder)
+				assertCORSHeaders(t, recorder, "", "")
+			}
+		})
+	}
+}
+
+func TestCORSOriginBound_NonASCIIAllowlist(t *testing.T) {
+	middleware := NewMiddleware([]string{"example.org", "café.example.org"}, nil)
+	if middleware.maxOriginLen != len("https://café.example.org") {
+		t.Fatalf("expected maxOriginLen %d, got: %d", len("https://café.example.org"), middleware.maxOriginLen)
+	}
+	if middleware.maxOriginInputLen <= middleware.maxOriginLen {
+		t.Fatalf("expected maxOriginInputLen (%d) > maxOriginLen (%d)", middleware.maxOriginInputLen, middleware.maxOriginLen)
+	}
+
+	oversizedASCII := "HTTPS://" + strings.Repeat("A", 500) + ".ORG"
+	oversizedNonASCII := "HTTPS://CAFÉ." + strings.Repeat("A", 500) + ".ORG"
+	mediumASCII := "HTTPS://" + strings.Repeat("A", 40) + ".ORG"
+
+	for _, origin := range []string{oversizedASCII, oversizedNonASCII, mediumASCII} {
+		if sanitized, ok := middleware.allowCORSOrigin(origin); ok || sanitized != "" {
+			t.Fatalf("expected oversized origin %q to be rejected, got (%q, %v)", origin, sanitized, ok)
+		}
 	}
 }
