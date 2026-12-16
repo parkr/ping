@@ -217,6 +217,7 @@ func TestSubmitV2_InvalidHost(t *testing.T) {
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("User-Agent", "go test client")
 	request.Header.Set("Referer", "https://example.org")
+	request.Header.Set("Origin", "https://example.org")
 
 	recorder := httptest.NewRecorder()
 	handler := NewHandler([]string{"example.org"}, "")
@@ -603,6 +604,7 @@ func TestSubmitV2_CrossTenantSpoofing(t *testing.T) {
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("User-Agent", "go test client")
 	request.Header.Set("Referer", "https://site-a.org/")
+	request.Header.Set("Origin", "https://site-a.org")
 
 	recorder := httptest.NewRecorder()
 	handler := NewHandler([]string{"site-a.org", "site-b.org"}, "")
@@ -714,6 +716,7 @@ func TestSubmitV2_AuthoritySmuggling(t *testing.T) {
 			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			request.Header.Set("User-Agent", "go test client")
 			request.Header.Set("Referer", "https://example.org/")
+			request.Header.Set("Origin", "https://example.org")
 
 			recorder := httptest.NewRecorder()
 			handler := NewHandler([]string{"example.org"}, "")
@@ -760,6 +763,7 @@ func TestSubmitV2_InvalidPath(t *testing.T) {
 			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			request.Header.Set("User-Agent", "go test client")
 			request.Header.Set("Referer", "https://example.org/")
+			request.Header.Set("Origin", "https://example.org")
 
 			recorder := httptest.NewRecorder()
 			handler := NewHandler([]string{"example.org"}, "")
