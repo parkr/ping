@@ -190,7 +190,11 @@ func ListDistinctColumnPage(db *sqlx.DB, col string, limit, offset int) ([]strin
 		return []string{}, nil
 	}
 
-	effectiveLimit := min(limit, maxDistinctLimit-offset)
+	remaining := maxDistinctLimit - offset
+	effectiveLimit := limit
+	if effectiveLimit > remaining {
+		effectiveLimit = remaining
+	}
 	innerLimit := offset + effectiveLimit
 
 	stmt, writeLocked, err := cache.lockStmt(db)
@@ -205,7 +209,13 @@ func ListDistinctColumnPage(db *sqlx.DB, col string, limit, offset int) ([]strin
 	}
 	defer rows.Close()
 
-	entries := make([]string, 0, min(effectiveLimit, 128))
+	capHint := effectiveLimit
+	if capHint < 0 {
+		capHint = 0
+	} else if capHint > 128 {
+		capHint = 128
+	}
+	entries := make([]string, 0, capHint)
 	for rows.Next() {
 		var val string
 		if err := rows.Scan(&val); err != nil {
