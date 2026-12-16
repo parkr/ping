@@ -1,2 +1,5 @@
-#!/bin/bash
-script/build && PORT=8972 PING_DB=./data/ping_development.sqlite3 ./ping
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p ./data
+script/build
+PORT=8972 PING_DB=./data/ping_development.sqlite3 ./ping -http=127.0.0.1:8972
