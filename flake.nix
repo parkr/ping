@@ -117,6 +117,12 @@
             (check (rejected { hosts = [ "" ]; }) "an empty host is rejected")
             (check (rejected { hosts = [ "a.com,b.com" ]; }) "a host with a comma is rejected")
             (check (rejected { hosts = [ "a com" ]; }) "a host with whitespace is rejected")
+            (check (rejected { hosts = [ "https://example.com" ]; }) "a host with a URL scheme is rejected")
+            (check (rejected { hosts = [ "example.com/path" ]; }) "a host with a path is rejected")
+            (check (rejected { hosts = [ ''"example.com"'' ]; }) "a host with quotes is rejected")
+            (check (has ''"-hosts=[::1]:8443"'' (exec {
+              hosts = [ "[::1]:8443" ];
+            })) "an IPv6 host with port is accepted")
             (check (has ''"-hosts=a.com,b.com:8443"'' (exec {
               hosts = [
                 "a.com"
@@ -128,7 +134,17 @@
             (check (rejected { port = 0; }) "port 0 is rejected")
             (check (rejected { port = 70000; }) "port 70000 is rejected")
             (check (rejected { baseUrl = "ftp://ping.example.com"; }) "a non-http baseUrl is rejected")
+            (check (rejected { baseUrl = "https://x/'alert(1)"; }) "a baseUrl with a single quote is rejected")
+            (check (rejected { baseUrl = "https://x/?q=1"; }) "a baseUrl with a query string is rejected")
+            (check (rejected { baseUrl = "https://x/#frag"; }) "a baseUrl with a fragment is rejected")
+            (check (rejected { baseUrl = ''https://x/"foo"''; }) "a baseUrl with double quotes is rejected")
+            (check (rejected { baseUrl = ''https://x/\foo''; }) "a baseUrl with a backslash is rejected")
+            (check (rejected { baseUrl = "https://x/<x>"; }) "a baseUrl with angle brackets is rejected")
+            (check (has ''"-baseurl=https://[::1]:8443/stats"'' (exec {
+              baseUrl = "https://[::1]:8443/stats";
+            })) "an IPv6 baseUrl with port and path is accepted")
             (check (rejected { listenAddress = "a b"; }) "a listenAddress with whitespace is rejected")
+            (check (rejected { listenAddress = ''"127.0.0.1"''; }) "a listenAddress with quotes is rejected")
             (check (rejected { stateDirectoryMode = "700"; }) "a 3-digit mode is rejected")
             (check (rejected { stateDirectoryMode = "0900"; }) "a non-octal mode is rejected")
 
@@ -142,22 +158,55 @@
             (check (has "%%eth0" (exec {
               listenAddress = "fe80::1%eth0";
             })) "a zone id's % is escaped for systemd")
+            (check (has ''"-http=[fe80::1%%eth0]:8000"'' (exec {
+              listenAddress = "[fe80::1%eth0]";
+            })) "a bracketed IPv6 address with zone id is kept and escaped")
             (check (
               let
-                e = exec { baseUrl = "https://x/a%20b?q=$1"; };
+                e = exec { baseUrl = "https://x/a%20b/$1"; };
               in
               has "%%20" e && has "$$1" e
             ) "% and $ in an argument are escaped for systemd")
 
-            # Ports and capabilities.
+            # Ports, capabilities, and systemd hardening.
             (check (!((service { }).serviceConfig ? AmbientCapabilities)) "no ambient capabilities by default")
             (check (
               (service { }).serviceConfig.CapabilityBoundingSet == ""
             ) "all capabilities dropped by default")
             (check (
+              (service { }).serviceConfig.PrivateUsers == true
+            ) "PrivateUsers is enabled on unprivileged ports")
+            (check (
               (service { port = 80; }).serviceConfig.AmbientCapabilities == [ "CAP_NET_BIND_SERVICE" ]
               && (service { port = 80; }).serviceConfig.CapabilityBoundingSet == [ "CAP_NET_BIND_SERVICE" ]
-            ) "a port below 1024 gets CAP_NET_BIND_SERVICE")
+              && (service { port = 80; }).serviceConfig.PrivateUsers == false
+            ) "a port below 1024 gets CAP_NET_BIND_SERVICE and disables PrivateUsers")
+            (check (
+              let
+                sc = (service { }).serviceConfig;
+              in
+              sc.MemoryDenyWriteExecute == true
+              &&
+                sc.SystemCallFilter == [
+                  "@system-service"
+                  "~@privileged"
+                  "~@resources"
+                ]
+              && sc.SystemCallArchitectures == "native"
+              && sc.ProtectKernelLogs == true
+              && sc.ProtectClock == true
+              && sc.ProtectHostname == true
+              && sc.ProtectProc == "invisible"
+              && sc.ProcSubset == "pid"
+              && sc.RestrictRealtime == true
+              && sc.RestrictSUIDSGID == true
+              && sc.DevicePolicy == "closed"
+              &&
+                sc.RestrictAddressFamilies == [
+                  "AF_INET"
+                  "AF_INET6"
+                ]
+            ) "systemd hardening directives are configured")
             (check (
               (evalWith { openFirewall = true; } { }).config.networking.firewall.allowedTCPPorts == [ 8000 ]
               && (evalWith { } { }).config.networking.firewall.allowedTCPPorts == [ ]
