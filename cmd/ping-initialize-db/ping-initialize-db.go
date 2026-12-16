@@ -8,7 +8,10 @@ import (
 )
 
 func VerifySchema(connection string) error {
-	_, err := database.Initialize(connection)
+	db, err := database.Initialize(connection)
+	if db != nil {
+		defer db.Close()
+	}
 	return err
 }
 

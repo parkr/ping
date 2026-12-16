@@ -49,7 +49,7 @@ jobs:
             echo "::error::${cmd} is not statically linked"; exit 1
           fi
         done
-        PING_DB= ./dist/ping-initialize-db-linux-${ARCH}
+        tmpdb=$(mktemp -u); PING_DB="$tmpdb" ./dist/ping-initialize-db-linux-${ARCH}; rm -f "$tmpdb"*
     - uses: actions/upload-artifact@v7
       with:
         name: ping-linux-${{ matrix.arch }}
