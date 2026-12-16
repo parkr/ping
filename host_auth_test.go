@@ -253,7 +253,7 @@ func TestSubmitV2_SchemePreservationAndRefererValidation(t *testing.T) {
 		handler.ServeHTTP(rec, req)
 
 		assertStatusCode(t, rec, http.StatusBadRequest)
-		if rec.Body.String() != `(function(){console.error("invalid referrer")})();` {
+		if rec.Body.String() != `(function(){console.error("invalid host")})();` {
 			t.Errorf("got body %q", rec.Body.String())
 		}
 	})
