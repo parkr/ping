@@ -3,6 +3,9 @@ REV:=$(shell git rev-parse HEAD)
 
 all: fmt build test
 
+deps:
+	go mod download
+
 fmt:
 	go fmt $(PKG)/...
 
@@ -19,7 +22,7 @@ docker-build:
 	docker build -t parkr/ping:$(REV) .
 
 docker-test: docker-build
-	docker run --name=ping-test --rm -it --net=host parkr/ping:$(REV)
+	docker run --name=ping-test --rm -it -p 127.0.0.1:8000:8000 parkr/ping:$(REV)
 
 docker-release: docker-build
 	docker push parkr/ping:$(REV)

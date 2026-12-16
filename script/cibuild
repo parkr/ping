@@ -1,2 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p ./data
 PING_DB='./data/ping_test.sqlite3' make -j8 all
