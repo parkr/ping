@@ -652,6 +652,7 @@ func TestStats_Success(t *testing.T) {
 		t.Fatal(err)
 	}
 	request.Header.Set("Referer", pingBaseURL+"/foobar")
+	request.Header.Set("Origin", pingBaseURL)
 
 	recorder := httptest.NewRecorder()
 	handler := NewHandler([]string{"ping.mywebsite.com"}, pingBaseURL)
@@ -934,6 +935,10 @@ func verifyCorsHeaders(t *testing.T, recorder *httptest.ResponseRecorder, origin
 	actual = recorder.Header().Get(cors.CorsAccessControlAllowMethodsHeaderName)
 	if actual != expectedAllowedMethods {
 		t.Errorf("expected %s: %v, got: %v", cors.CorsAccessControlAllowMethodsHeaderName, expectedAllowedMethods, actual)
+	}
+
+	if !slices.Contains(recorder.Header().Values("Vary"), "Origin") {
+		t.Errorf("expected Vary header to include Origin, got: %v", recorder.Header().Values("Vary"))
 	}
 }
 
