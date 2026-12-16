@@ -5,15 +5,23 @@ import (
 	"strings"
 )
 
-const SecGPCHeaderName = "Sec-GPC"
-const SecGPCHeaderValue = "1"
+const (
+	SecGPCHeaderName         = "Sec-GPC"
+	SecGPCHeaderValue        = "1"
+	canonicalSecGPCHeaderKey = "Sec-Gpc"
+)
 
 func RequestsGlobalPrivacyControl(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
-	for _, value := range r.Header.Values(SecGPCHeaderName) {
-		for _, part := range strings.Split(value, ",") {
+	for _, value := range r.Header[canonicalSecGPCHeaderKey] {
+		if value == SecGPCHeaderValue {
+			return true
+		}
+		for rem := value; rem != ""; {
+			var part string
+			part, rem, _ = strings.Cut(rem, ",")
 			if strings.TrimSpace(part) == SecGPCHeaderValue {
 				return true
 			}
@@ -23,7 +31,7 @@ func RequestsGlobalPrivacyControl(r *http.Request) bool {
 }
 
 func SetGlobalPrivacyControl(w http.ResponseWriter) {
-	w.Header().Set(SecGPCHeaderName, SecGPCHeaderValue)
+	w.Header()[canonicalSecGPCHeaderKey] = []string{SecGPCHeaderValue}
 }
 
 func NewMiddleware(nextHandler http.Handler) http.Handler {
@@ -35,8 +43,11 @@ type secgpcMiddleware struct {
 }
 
 func (d secgpcMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Add("Vary", SecGPCHeaderName)
-	w.Header().Set("Cache-Control", "no-store")
+	h := w.Header()
+	h["Vary"] = append(h["Vary"], SecGPCHeaderName)
+	if cc := h["Cache-Control"]; len(cc) != 1 || cc[0] != "no-store" {
+		h["Cache-Control"] = []string{"no-store"}
+	}
 	if RequestsGlobalPrivacyControl(r) {
 		SetGlobalPrivacyControl(w)
 		// Note: All w.Header() modifications must be made BEFORE this call.
