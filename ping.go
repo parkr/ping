@@ -173,7 +173,7 @@ func (h pingHandler) pingv1(w http.ResponseWriter, r *http.Request) {
 	parsedReferer, err := parseReferer(r.Referer())
 	if err != nil {
 		log.Printf("referer invalid (%q): %v", sanitizeUserInput(r.Referer()), err)
-		jsv1.Error(w, http.StatusBadRequest, err.Error())
+		jsv1.Error(w, http.StatusBadRequest, "invalid referrer")
 		return
 	}
 
@@ -205,8 +205,8 @@ func recordVisit(w http.ResponseWriter, r *http.Request, host, path string, trus
 	log.Println("Logging visit:", sanitizeUserInput(visit.String()))
 
 	if err := visit.Save(db); err != nil {
-		log.Println("Error saving to db:", err)
-		jsv1.Error(w, http.StatusInternalServerError, err.Error())
+		log.Printf("error saving visit to db: %v", err)
+		jsv1.Error(w, http.StatusInternalServerError, "unable to record visit")
 		return
 	}
 
@@ -275,7 +275,7 @@ func (s submitv2Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	outerReferer, err := parseReferer(r.Referer())
 	if err != nil {
 		log.Printf("referer invalid (%q): %v", sanitizeUserInput(r.Referer()), err)
-		jsv1.Error(w, http.StatusBadRequest, err.Error())
+		jsv1.Error(w, http.StatusBadRequest, "invalid referrer")
 		return
 	}
 	if (outerReferer.Scheme != "http" && outerReferer.Scheme != "https") || outerReferer.User != nil || outerReferer.Host == "" {
@@ -322,13 +322,15 @@ func (c countsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	views, err := analytics.ViewsForHostPath(db, host, path)
 	if err != nil {
-		jsonError(w, http.StatusInternalServerError, err.Error())
+		log.Printf("error querying views: %v", err)
+		jsonError(w, http.StatusInternalServerError, "unable to query analytics")
 		return
 	}
 
 	visitors, err := analytics.VisitorsForHostPath(db, host, path)
 	if err != nil {
-		jsonError(w, http.StatusInternalServerError, err.Error())
+		log.Printf("error querying visitors: %v", err)
+		jsonError(w, http.StatusInternalServerError, "unable to query analytics")
 		return
 	}
 
@@ -393,9 +395,15 @@ func all(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	entries, err := analytics.ListDistinctColumn(db, thing)
+	var entries []string
+	if thing == "path" {
+		entries, err = analytics.AllPaths(db)
+	} else {
+		entries, err = analytics.AllHosts(db)
+	}
 	if err != nil {
-		jsonError(w, http.StatusInternalServerError, err.Error())
+		log.Printf("error querying distinct entries: %v", err)
+		jsonError(w, http.StatusInternalServerError, "unable to query analytics")
 		return
 	}
 
@@ -437,11 +445,24 @@ func health(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := db.Ping(); err != nil {
-		http.Error(w, "error pinging db: "+err.Error(), http.StatusInternalServerError)
+		log.Printf("error pinging db: %v", err)
+		http.Error(w, "database unavailable", http.StatusInternalServerError)
 		return
 	}
 
-	fmt.Fprint(w, "healthy")
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if _, err := fmt.Fprint(w, "healthy"); err != nil {
+		log.Printf("error writing health response: %v", err)
+	}
+}
+
+// securityHeadersMiddleware sets baseline defensive headers on every response.
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // limitBodyMiddleware rejects multipart/form-data payloads (avoiding disk spills
@@ -528,7 +549,8 @@ func NewHandlerWithAdminTokenAndTrustedProxies(allowedHosts []string, pingBaseUR
 		}
 	}
 	mux := http.NewServeMux()
-	mux.Handle("/_health", allowMethodsMiddleware(http.HandlerFunc(health), http.MethodGet, http.MethodHead))
+	mux.Handle("/_health", securityHeadersMiddleware(
+		allowMethodsMiddleware(http.HandlerFunc(health), http.MethodGet, http.MethodHead)))
 	pingMiddleware := secgpc.NewMiddleware(
 		dnt.NewMiddleware(
 			NewHostAuthMiddleware(allowedHosts,
@@ -537,8 +559,8 @@ func NewHandlerWithAdminTokenAndTrustedProxies(allowedHosts []string, pingBaseUR
 		limitBodyMiddleware(maxBodyBytes, pingMiddleware),
 		http.MethodGet,
 	)
-	mux.Handle("/ping", limitedPingHandler)
-	mux.Handle("/ping.js", limitedPingHandler)
+	mux.Handle("/ping", securityHeadersMiddleware(limitedPingHandler))
+	mux.Handle("/ping.js", securityHeadersMiddleware(limitedPingHandler))
 	submitHandler := cors.NewMiddleware(allowedHosts,
 		allowMethodsMiddleware(
 			limitBodyMiddleware(maxBodyBytes,
@@ -547,17 +569,17 @@ func NewHandlerWithAdminTokenAndTrustedProxies(allowedHosts []string, pingBaseUR
 						NewHostAuthMiddleware(allowedHosts,
 							submitv2Handler{trustedProxies: trusted})))),
 			http.MethodPost))
-	mux.Handle("/submit", submitHandler)
-	mux.Handle("/submit.js", submitHandler)
-	mux.Handle("/counts", cors.NewMiddleware(allowedHosts,
+	mux.Handle("/submit", securityHeadersMiddleware(submitHandler))
+	mux.Handle("/submit.js", securityHeadersMiddleware(submitHandler))
+	mux.Handle("/counts", securityHeadersMiddleware(cors.NewMiddleware(allowedHosts,
 		allowMethodsMiddleware(
 			limitBodyMiddleware(maxBodyBytes, countsHandler{allowedHosts: allowedHostsMap}),
-			http.MethodGet, http.MethodPost)))
-	mux.Handle("/all", newAdminAuthMiddleware(adminToken,
+			http.MethodGet, http.MethodPost))))
+	mux.Handle("/all", securityHeadersMiddleware(newAdminAuthMiddleware(adminToken,
 		allowMethodsMiddleware(
 			limitBodyMiddleware(maxBodyBytes, http.HandlerFunc(all)),
-			http.MethodGet, http.MethodPost)))
-	mux.Handle("/stats.js", cors.NewMiddleware(allowedHosts,
-		allowMethodsMiddleware(statsHandler{pingBaseURL}, http.MethodGet, http.MethodHead)))
+			http.MethodGet, http.MethodPost))))
+	mux.Handle("/stats.js", securityHeadersMiddleware(cors.NewMiddleware(allowedHosts,
+		allowMethodsMiddleware(statsHandler{pingBaseURL}, http.MethodGet, http.MethodHead))))
 	return mux
 }

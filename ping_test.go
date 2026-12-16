@@ -918,10 +918,374 @@ func TestPing_ClientIPExtraction(t *testing.T) {
 	}
 }
 
+func TestSecurityHeadersAllEndpoints(t *testing.T) {
+	origDB := db
+	defer func() { db = origDB }()
+
+	testDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("unexpected error initializing database: %+v", err)
+	}
+	defer testDB.Close()
+	db = testDB
+
+	handler := NewHandlerWithAdminToken([]string{"example.org"}, "http://example.org", "test-secret")
+
+	testCases := []struct {
+		name                string
+		method              string
+		target              string
+		body                string
+		headers             map[string]string
+		expectedCode        int
+		expectedContentType string
+	}{
+		{
+			name:                "health",
+			method:              http.MethodGet,
+			target:              "/_health",
+			expectedCode:        http.StatusOK,
+			expectedContentType: "text/plain; charset=utf-8",
+		},
+		{
+			name:         "health_method_not_allowed",
+			method:       http.MethodPost,
+			target:       "/_health",
+			expectedCode: http.StatusMethodNotAllowed,
+		},
+		{
+			name:   "ping_v1",
+			method: http.MethodGet,
+			target: "/ping",
+			headers: map[string]string{
+				"Referer":    "http://example.org/root",
+				"User-Agent": "go test client",
+			},
+			expectedCode:        http.StatusCreated,
+			expectedContentType: "application/javascript; charset=utf-8",
+		},
+		{
+			name:   "ping_js",
+			method: http.MethodGet,
+			target: "/ping.js",
+			headers: map[string]string{
+				"Referer":    "http://example.org/root",
+				"User-Agent": "go test client",
+			},
+			expectedCode:        http.StatusCreated,
+			expectedContentType: "application/javascript; charset=utf-8",
+		},
+		{
+			name:   "ping_v2",
+			method: http.MethodGet,
+			target: "/ping?v=2",
+			headers: map[string]string{
+				"Referer":    "http://example.org/root",
+				"User-Agent": "go test client",
+			},
+			expectedCode:        http.StatusOK,
+			expectedContentType: "application/javascript",
+		},
+		{
+			name:   "ping_dnt",
+			method: http.MethodGet,
+			target: "/ping",
+			headers: map[string]string{
+				"Referer":    "http://example.org/root",
+				"User-Agent": "go test client",
+				"DNT":        "1",
+			},
+			expectedCode: http.StatusNoContent,
+		},
+		{
+			name:   "ping_sec_gpc",
+			method: http.MethodGet,
+			target: "/ping",
+			headers: map[string]string{
+				"Referer":    "http://example.org/root",
+				"User-Agent": "go test client",
+				"Sec-GPC":    "1",
+			},
+			expectedCode: http.StatusNoContent,
+		},
+		{
+			name:   "submit",
+			method: http.MethodPost,
+			target: "/submit",
+			body:   "host=example.org&path=/root",
+			headers: map[string]string{
+				"Content-Type": "application/x-www-form-urlencoded",
+				"Referer":      "https://example.org/",
+				"User-Agent":   "go test client",
+			},
+			expectedCode:        http.StatusCreated,
+			expectedContentType: "application/javascript; charset=utf-8",
+		},
+		{
+			name:   "submit_js",
+			method: http.MethodPost,
+			target: "/submit.js",
+			body:   "host=example.org&path=/root",
+			headers: map[string]string{
+				"Content-Type": "application/x-www-form-urlencoded",
+				"Referer":      "https://example.org/",
+				"User-Agent":   "go test client",
+			},
+			expectedCode:        http.StatusCreated,
+			expectedContentType: "application/javascript; charset=utf-8",
+		},
+		{
+			name:   "counts",
+			method: http.MethodPost,
+			target: "/counts",
+			body:   "host=example.org&path=/root",
+			headers: map[string]string{
+				"Content-Type": "application/x-www-form-urlencoded",
+			},
+			expectedCode:        http.StatusOK,
+			expectedContentType: "application/json; charset=utf-8",
+		},
+		{
+			name:                "counts_missing_param",
+			method:              http.MethodPost,
+			target:              "/counts",
+			expectedCode:        http.StatusBadRequest,
+			expectedContentType: "application/json; charset=utf-8",
+		},
+		{
+			name:   "counts_options",
+			method: http.MethodOptions,
+			target: "/counts",
+			headers: map[string]string{
+				"Origin": "https://example.org",
+			},
+			expectedCode: http.StatusNoContent,
+		},
+		{
+			name:   "all",
+			method: http.MethodPost,
+			target: "/all",
+			body:   "type=host",
+			headers: map[string]string{
+				"Content-Type":  "application/x-www-form-urlencoded",
+				"Authorization": "Bearer test-secret",
+			},
+			expectedCode:        http.StatusOK,
+			expectedContentType: "application/json; charset=utf-8",
+		},
+		{
+			name:                "stats_js",
+			method:              http.MethodGet,
+			target:              "/stats.js",
+			expectedCode:        http.StatusOK,
+			expectedContentType: "application/javascript; charset=utf-8",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			request, err := http.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range tc.headers {
+				request.Header.Set(k, v)
+			}
+
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, request)
+
+			assertStatusCode(t, recorder, tc.expectedCode)
+			verifySecurityHeaders(t, recorder)
+			if tc.expectedContentType != "" {
+				actualContentType := recorder.Header().Get("Content-Type")
+				if actualContentType != tc.expectedContentType {
+					t.Errorf("expected Content-Type %q, got %q", tc.expectedContentType, actualContentType)
+				}
+			}
+		})
+	}
+}
+
+func TestClosedDBErrorsAreSanitized(t *testing.T) {
+	origDB := db
+	defer func() { db = origDB }()
+
+	closedDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("unexpected error initializing database: %+v", err)
+	}
+	if err := closedDB.Close(); err != nil {
+		t.Fatalf("unexpected error closing database: %+v", err)
+	}
+	db = closedDB
+
+	handler := NewHandlerWithAdminToken([]string{"example.org"}, "", "test-secret")
+
+	testCases := []struct {
+		name                string
+		method              string
+		target              string
+		body                string
+		headers             map[string]string
+		expectedBody        string
+		expectedContentType string
+	}{
+		{
+			name:                "health",
+			method:              http.MethodGet,
+			target:              "/_health",
+			expectedBody:        "database unavailable\n",
+			expectedContentType: "text/plain; charset=utf-8",
+		},
+		{
+			name:   "ping",
+			method: http.MethodGet,
+			target: "/ping",
+			headers: map[string]string{
+				"Referer":    "http://example.org/root",
+				"User-Agent": "go test client",
+			},
+			expectedBody:        `(function(){console.error("unable to record visit")})();`,
+			expectedContentType: "application/javascript; charset=utf-8",
+		},
+		{
+			name:   "counts",
+			method: http.MethodPost,
+			target: "/counts",
+			body:   "host=example.org&path=/root",
+			headers: map[string]string{
+				"Content-Type": "application/x-www-form-urlencoded",
+			},
+			expectedBody:        `{"error":"unable to query analytics"}` + "\n",
+			expectedContentType: "application/json; charset=utf-8",
+		},
+		{
+			name:   "all_host",
+			method: http.MethodPost,
+			target: "/all",
+			body:   "type=host",
+			headers: map[string]string{
+				"Content-Type":  "application/x-www-form-urlencoded",
+				"Authorization": "Bearer test-secret",
+			},
+			expectedBody:        `{"error":"unable to query analytics"}` + "\n",
+			expectedContentType: "application/json; charset=utf-8",
+		},
+		{
+			name:   "all_path",
+			method: http.MethodPost,
+			target: "/all",
+			body:   "type=path",
+			headers: map[string]string{
+				"Content-Type":  "application/x-www-form-urlencoded",
+				"Authorization": "Bearer test-secret",
+			},
+			expectedBody:        `{"error":"unable to query analytics"}` + "\n",
+			expectedContentType: "application/json; charset=utf-8",
+		},
+	}
+
+	leakedSubstrings := []string{"database is closed", "sql:", "sqlite"}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			request, err := http.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range tc.headers {
+				request.Header.Set(k, v)
+			}
+
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, request)
+
+			assertStatusCode(t, recorder, http.StatusInternalServerError)
+			verifySecurityHeaders(t, recorder)
+
+			actualContentType := recorder.Header().Get("Content-Type")
+			if actualContentType != tc.expectedContentType {
+				t.Errorf("expected Content-Type %q, got %q", tc.expectedContentType, actualContentType)
+			}
+
+			body := recorder.Body.String()
+			if body != tc.expectedBody {
+				t.Errorf("handler returned unexpected body: got %q want %q", body, tc.expectedBody)
+			}
+			for _, leaked := range leakedSubstrings {
+				if strings.Contains(strings.ToLower(body), leaked) {
+					t.Errorf("response body leaked internal error %q: %q", leaked, body)
+				}
+			}
+		})
+	}
+}
+
+func TestPingV1InvalidReferrerSanitized(t *testing.T) {
+	testCases := []struct {
+		name    string
+		referer string
+	}{
+		{name: "empty", referer: ""},
+		{name: "malformed", referer: "://bad"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			request, err := http.NewRequest(http.MethodGet, "/ping", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.referer != "" {
+				request.Header.Set("Referer", tc.referer)
+			}
+
+			recorder := httptest.NewRecorder()
+			(pingHandler{}).pingv1(recorder, request)
+
+			assertStatusCode(t, recorder, http.StatusBadRequest)
+			expected := `(function(){console.error("invalid referrer")})();`
+			if recorder.Body.String() != expected {
+				t.Errorf("handler returned unexpected body: got %q want %q", recorder.Body.String(), expected)
+			}
+		})
+	}
+}
+
+func TestWriteJsonResponseMarshalErrorSanitized(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	writeJsonResponse(recorder, make(chan int))
+
+	assertStatusCode(t, recorder, http.StatusInternalServerError)
+	actualContentType := recorder.Header().Get("Content-Type")
+	if actualContentType != "application/json; charset=utf-8" {
+		t.Errorf("expected Content-Type %q, got %q", "application/json; charset=utf-8", actualContentType)
+	}
+	expected := `{"error":"unable to serialize response"}` + "\n"
+	if recorder.Body.String() != expected {
+		t.Errorf("unexpected body: got %q want %q", recorder.Body.String(), expected)
+	}
+}
+
 func assertStatusCode(t *testing.T, recorder *httptest.ResponseRecorder, expectedCode int) {
 	if recorder.Code != expectedCode {
 		t.Errorf("handler expected status code %d, got %v",
 			expectedCode, recorder.Code)
+	}
+}
+
+func verifySecurityHeaders(t *testing.T, recorder *httptest.ResponseRecorder) {
+	t.Helper()
+
+	expectedHeaders := map[string]string{
+		"X-Content-Type-Options": "nosniff",
+		"Cache-Control":          "no-store",
+	}
+	for name, expected := range expectedHeaders {
+		if actual := recorder.Header().Get(name); actual != expected {
+			t.Errorf("expected %s: %q, got %q", name, expected, actual)
+		}
 	}
 }
 

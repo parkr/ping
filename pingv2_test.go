@@ -826,7 +826,7 @@ func TestSubmitV2_DirectEmptyReferer(t *testing.T) {
 	submitv2Handler{}.ServeHTTP(recorder, request)
 
 	assertStatusCode(t, recorder, http.StatusBadRequest)
-	expected := `(function(){console.error("referer is empty")})();`
+	expected := `(function(){console.error("invalid referrer")})();`
 	if recorder.Body.String() != expected {
 		t.Errorf("submitv2 body is not expected string %q, got: %v",
 			expected, recorder.Body.String())
