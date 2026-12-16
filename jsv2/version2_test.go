@@ -129,7 +129,7 @@ func TestWrite_SpecialCharsEscapedSafely(t *testing.T) {
 			name:        "single and double quotes",
 			pingBaseURL: `https://analytics.example.net/a'b"c`,
 			wantURL:     `https://analytics.example.net/a'b"c/submit.js`,
-			mustContain: []string{`\"`},
+			mustContain: []string{`\u0027`, `\"`},
 		},
 		{
 			name:        "single quote injection payload",
@@ -178,6 +178,9 @@ func TestWrite_SpecialCharsEscapedSafely(t *testing.T) {
 			arg := extractVisitURLArg(t, body)
 			if !strings.HasPrefix(arg, `"`) || !strings.HasSuffix(arg, `"`) {
 				t.Fatalf("new URL argument %q is not a double-quoted JSON string", arg)
+			}
+			if strings.Contains(arg, `'`) {
+				t.Errorf("new URL argument %q contains unescaped single quote", arg)
 			}
 
 			var decoded string

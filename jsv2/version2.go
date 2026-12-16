@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const returnedJavaScript = `
+const returnedJavaScriptPrefix = `
 function logVisit(document) {
 	var httpRequest = new XMLHttpRequest();
 	httpRequest.onreadystatechange = () => {
@@ -25,7 +25,9 @@ function logVisit(document) {
 	const visitSearchParams = new URLSearchParams()
 	visitSearchParams.append('host', document.location.hostname)
 	visitSearchParams.append('path', document.location.pathname)
-	const visitURL = %s
+	const visitURL = `
+
+const returnedJavaScriptSuffix = `
 	visitURL.search = "?" + visitSearchParams.toString()
 	httpRequest.open('POST', visitURL.toString(), true);
 	httpRequest.send();
@@ -50,7 +52,8 @@ func submitURLExpr(pingBaseURL string) string {
 		if base != "" {
 			encodedURL, err := json.Marshal(base + "/submit.js")
 			if err == nil {
-				return fmt.Sprintf("new URL(%s)", encodedURL)
+				escapedURL := strings.ReplaceAll(string(encodedURL), "'", `\u0027`)
+				return fmt.Sprintf("new URL(%s)", escapedURL)
 			}
 		}
 	}
@@ -58,10 +61,13 @@ func submitURLExpr(pingBaseURL string) string {
 }
 
 func Write(w http.ResponseWriter, code int, pingBaseURL string) {
-	body := fmt.Sprintf(returnedJavaScript, submitURLExpr(pingBaseURL))
+	visitURL := submitURLExpr(pingBaseURL)
+	contentLength := len(returnedJavaScriptPrefix) + len(visitURL) + len(returnedJavaScriptSuffix)
 	w.Header().Set("Content-Type", "application/javascript")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.Header().Set("Content-Length", strconv.Itoa(contentLength))
 	// Note: All w.Header() modifications must be made BEFORE this call.
 	w.WriteHeader(code)
-	io.WriteString(w, body)
+	io.WriteString(w, returnedJavaScriptPrefix)
+	io.WriteString(w, visitURL)
+	io.WriteString(w, returnedJavaScriptSuffix)
 }
