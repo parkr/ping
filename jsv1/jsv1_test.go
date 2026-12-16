@@ -1,6 +1,7 @@
 package jsv1
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -107,6 +108,12 @@ func TestError(t *testing.T) {
 			code:         http.StatusInternalServerError,
 			errMsg:       "bad\\host\n\r\t<&>\"'",
 			expectedBody: `(function(){console.error("bad\\host\n\r\t\u003c\u0026\u003e\"'")})();`,
+		},
+		{
+			name:         "unicode line and paragraph separators",
+			code:         http.StatusBadRequest,
+			errMsg:       "line\u2028sep\u2029",
+			expectedBody: `(function(){console.error("line\u2028sep\u2029")})();`,
 		},
 	}
 
@@ -221,6 +228,73 @@ func TestWriteStats(t *testing.T) {
 			}
 			if decodedURL != tc.expectedCountURL {
 				t.Errorf("expected decoded counts URL %q, got %q", tc.expectedCountURL, decodedURL)
+			}
+		})
+	}
+}
+
+func TestStatsScriptMatchesWriteStats(t *testing.T) {
+	tests := []struct {
+		name        string
+		pingBaseURL string
+	}{
+		{
+			name:        "empty base url",
+			pingBaseURL: "",
+		},
+		{
+			name:        "whitespace base url",
+			pingBaseURL: "   ",
+		},
+		{
+			name:        "standard base url",
+			pingBaseURL: "https://ping.example.com",
+		},
+		{
+			name:        "trailing slashes trimmed",
+			pingBaseURL: "https://ping.example.com///",
+		},
+		{
+			name:        "single quote and percent encoding",
+			pingBaseURL: "https://ping.example.com/it's%20here",
+		},
+		{
+			name:        "adversarial xss script tag quotes and line separators",
+			pingBaseURL: "https://evil.example.com/</script>'\"\u2028\u2029",
+		},
+		{
+			name:        "adversarial xss injection with backslash",
+			pingBaseURL: `https://evil.example.com/'; alert(1);//%20"</script>\`,
+		},
+		{
+			name:        "multibyte utf8 url",
+			pingBaseURL: "https://analytics.example.net/café?a=1&b=2",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			recLegacy := newHeaderOrderRecorder()
+			WriteStats(recLegacy, tc.pingBaseURL)
+			bodyLegacy := assertJSResponse(t, recLegacy, http.StatusOK)
+
+			script := NewStatsScript(tc.pingBaseURL)
+			for attempt := 0; attempt < 2; attempt++ {
+				recScript := newHeaderOrderRecorder()
+				script.Write(recScript)
+				bodyScript := assertJSResponse(t, recScript, http.StatusOK)
+
+				if !bytes.Equal([]byte(bodyScript), []byte(bodyLegacy)) {
+					t.Errorf("attempt %d: StatsScript.Write body differs from WriteStats:\ngot:\n%s\nwant:\n%s", attempt, bodyScript, bodyLegacy)
+				}
+				if !reflect.DeepEqual(recScript.Result().Header, recLegacy.Result().Header) {
+					t.Errorf("attempt %d: StatsScript.Write headers = %v, want %v", attempt, recScript.Result().Header, recLegacy.Result().Header)
+				}
+				for _, forbidden := range []string{"</script>", "\u2028", "\u2029"} {
+					if strings.Contains(bodyScript, forbidden) {
+						t.Errorf("attempt %d: body unexpectedly contains %q", attempt, forbidden)
+					}
+				}
 			}
 		})
 	}

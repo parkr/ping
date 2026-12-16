@@ -154,6 +154,7 @@ func parseReferer(referer string) (*url.URL, error) {
 type pingHandler struct {
 	trustedProxies []netip.Prefix
 	pingBaseURL    string
+	v2Script       *jsv2.Script
 }
 
 // ServeHTTP routes to pingv1 or pingv2 depending on the version code in the form.
@@ -161,6 +162,10 @@ func (h pingHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	version := r.FormValue("v")
 	switch version {
 	case "2":
+		if h.v2Script != nil {
+			h.v2Script.Write(w, http.StatusOK)
+			return
+		}
 		pingv2(w, r, h.pingBaseURL)
 	default:
 		h.pingv1(w, r)
@@ -433,9 +438,14 @@ func newAdminAuthMiddleware(adminToken string, next http.Handler) http.Handler {
 
 type statsHandler struct {
 	pingBaseURL string
+	script      *jsv1.StatsScript
 }
 
 func (s statsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.script != nil {
+		s.script.Write(w)
+		return
+	}
 	jsv1.WriteStats(w, s.pingBaseURL)
 }
 
@@ -555,7 +565,11 @@ func NewHandlerWithAdminTokenAndTrustedProxies(allowedHosts []string, pingBaseUR
 	pingMiddleware := secgpc.NewMiddleware(
 		dnt.NewMiddleware(
 			NewHostAuthMiddleware(allowedHosts,
-				pingHandler{trustedProxies: trusted, pingBaseURL: pingBaseURL})))
+				pingHandler{
+					trustedProxies: trusted,
+					pingBaseURL:    pingBaseURL,
+					v2Script:       jsv2.NewScript(pingBaseURL),
+				})))
 	limitedPingHandler := allowMethodsMiddleware(
 		limitBodyMiddleware(maxBodyBytes, pingMiddleware),
 		http.MethodGet,
@@ -581,6 +595,9 @@ func NewHandlerWithAdminTokenAndTrustedProxies(allowedHosts []string, pingBaseUR
 			limitBodyMiddleware(maxBodyBytes, http.HandlerFunc(all)),
 			http.MethodGet, http.MethodPost))))
 	mux.Handle("/stats.js", securityHeadersMiddleware(cors.NewMiddleware(allowedHosts,
-		allowMethodsMiddleware(statsHandler{pingBaseURL}, http.MethodGet, http.MethodHead))))
+		allowMethodsMiddleware(statsHandler{
+			pingBaseURL: pingBaseURL,
+			script:      jsv1.NewStatsScript(pingBaseURL),
+		}, http.MethodGet, http.MethodHead))))
 	return mux
 }

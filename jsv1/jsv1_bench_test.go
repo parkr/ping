@@ -63,3 +63,18 @@ func BenchmarkWriteStats(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkStatsScriptWrite(b *testing.B) {
+	script := NewStatsScript("https://ping.example.org")
+	w := newBenchResponseWriter()
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		w.reset()
+		script.Write(w)
+		if w.code != http.StatusOK {
+			b.Fatalf("status = %d, want %d", w.code, http.StatusOK)
+		}
+	}
+}

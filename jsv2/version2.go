@@ -1,13 +1,14 @@
 package jsv2
 
 import (
+	"bytes"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
 )
+
+const jsContentType = "application/javascript"
 
 const returnedJavaScriptPrefix = `
 function logVisit(document) {
@@ -45,29 +46,74 @@ const returnedJavaScriptSuffix = `
 })()
 `
 
-func submitURLExpr(pingBaseURL string) string {
+var (
+	returnedJavaScriptPrefixBytes = []byte(returnedJavaScriptPrefix)
+	returnedJavaScriptSuffixBytes = []byte(returnedJavaScriptSuffix)
+	defaultSubmitURLExprBytes     = []byte("new URL('/submit.js', window.location.origin)")
+	singleQuoteBytes              = []byte("'")
+	escapedSingleQuoteBytes       = []byte(`\u0027`)
+)
+
+func submitURLExpr(pingBaseURL string) []byte {
 	trimmedBaseURL := strings.TrimSpace(pingBaseURL)
 	if trimmedBaseURL != "" {
 		base := strings.TrimRight(trimmedBaseURL, "/")
 		if base != "" {
 			encodedURL, err := json.Marshal(base + "/submit.js")
 			if err == nil {
-				escapedURL := strings.ReplaceAll(string(encodedURL), "'", `\u0027`)
-				return fmt.Sprintf("new URL(%s)", escapedURL)
+				escapedURL := encodedURL
+				if bytes.IndexByte(encodedURL, '\'') >= 0 {
+					escapedURL = bytes.ReplaceAll(encodedURL, singleQuoteBytes, escapedSingleQuoteBytes)
+				}
+				expr := make([]byte, 0, len("new URL(")+len(escapedURL)+1)
+				expr = append(expr, "new URL("...)
+				expr = append(expr, escapedURL...)
+				expr = append(expr, ')')
+				return expr
 			}
 		}
 	}
-	return "new URL('/submit.js', window.location.origin)"
+	return defaultSubmitURLExprBytes
+}
+
+// Script holds a pre-rendered v2 tracking script response for a fixed ping base URL.
+type Script struct {
+	body          []byte
+	contentLength string
+}
+
+// NewScript pre-renders the v2 tracking script body and Content-Length for pingBaseURL.
+func NewScript(pingBaseURL string) *Script {
+	visitURL := submitURLExpr(pingBaseURL)
+	body := make([]byte, 0, len(returnedJavaScriptPrefixBytes)+len(visitURL)+len(returnedJavaScriptSuffixBytes))
+	body = append(body, returnedJavaScriptPrefixBytes...)
+	body = append(body, visitURL...)
+	body = append(body, returnedJavaScriptSuffixBytes...)
+	return &Script{
+		body:          body,
+		contentLength: strconv.Itoa(len(body)),
+	}
+}
+
+// Write writes the pre-rendered v2 tracking script response headers and body to w.
+func (s *Script) Write(w http.ResponseWriter, code int) {
+	h := w.Header()
+	h["Content-Type"] = []string{jsContentType}
+	h["Content-Length"] = []string{s.contentLength}
+	// Note: All w.Header() modifications must be made BEFORE this call.
+	w.WriteHeader(code)
+	w.Write(s.body)
 }
 
 func Write(w http.ResponseWriter, code int, pingBaseURL string) {
 	visitURL := submitURLExpr(pingBaseURL)
-	contentLength := len(returnedJavaScriptPrefix) + len(visitURL) + len(returnedJavaScriptSuffix)
-	w.Header().Set("Content-Type", "application/javascript")
-	w.Header().Set("Content-Length", strconv.Itoa(contentLength))
+	contentLength := len(returnedJavaScriptPrefixBytes) + len(visitURL) + len(returnedJavaScriptSuffixBytes)
+	h := w.Header()
+	h["Content-Type"] = []string{jsContentType}
+	h["Content-Length"] = []string{strconv.Itoa(contentLength)}
 	// Note: All w.Header() modifications must be made BEFORE this call.
 	w.WriteHeader(code)
-	io.WriteString(w, returnedJavaScriptPrefix)
-	io.WriteString(w, visitURL)
-	io.WriteString(w, returnedJavaScriptSuffix)
+	w.Write(returnedJavaScriptPrefixBytes)
+	w.Write(visitURL)
+	w.Write(returnedJavaScriptSuffixBytes)
 }
