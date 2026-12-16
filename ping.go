@@ -186,21 +186,25 @@ func (h pingHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.pingv1(w, r)
 			return
 		case "v=2":
-			pingv2(w, r, h.pingBaseURL)
+			h.serveV2(w, r)
 			return
 		}
 	}
 	version := r.FormValue("v")
 	switch version {
 	case "2":
-		if h.v2Script != nil {
-			h.v2Script.Write(w, http.StatusOK)
-			return
-		}
-		pingv2(w, r, h.pingBaseURL)
+		h.serveV2(w, r)
 	default:
 		h.pingv1(w, r)
 	}
+}
+
+func (h pingHandler) serveV2(w http.ResponseWriter, r *http.Request) {
+	if h.v2Script != nil {
+		h.v2Script.Write(w, http.StatusOK)
+		return
+	}
+	pingv2(w, r, h.pingBaseURL)
 }
 
 // pingv1 implements the referer-based logging.

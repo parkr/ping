@@ -19,6 +19,7 @@ var (
 type benchResponseWriter struct {
 	header http.Header
 	status int
+	bytes  int
 }
 
 func newBenchResponseWriter() *benchResponseWriter {
@@ -33,6 +34,7 @@ func (w *benchResponseWriter) Write(p []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
+	w.bytes += len(p)
 	return len(p), nil
 }
 
@@ -43,6 +45,7 @@ func (w *benchResponseWriter) WriteHeader(statusCode int) {
 func (w *benchResponseWriter) reset() {
 	clear(w.header)
 	w.status = 0
+	w.bytes = 0
 }
 
 type reusableStringBody struct {
