@@ -2,13 +2,24 @@ package secgpc
 
 import (
 	"net/http"
+	"strings"
 )
 
 const SecGPCHeaderName = "Sec-GPC"
 const SecGPCHeaderValue = "1"
 
 func RequestsGlobalPrivacyControl(r *http.Request) bool {
-	return r.Header.Get(SecGPCHeaderName) == SecGPCHeaderValue
+	if r == nil {
+		return false
+	}
+	for _, value := range r.Header.Values(SecGPCHeaderName) {
+		for _, part := range strings.Split(value, ",") {
+			if strings.TrimSpace(part) == SecGPCHeaderValue {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func SetGlobalPrivacyControl(w http.ResponseWriter) {
@@ -24,6 +35,8 @@ type secgpcMiddleware struct {
 }
 
 func (d secgpcMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Add("Vary", SecGPCHeaderName)
+	w.Header().Set("Cache-Control", "no-store")
 	if RequestsGlobalPrivacyControl(r) {
 		SetGlobalPrivacyControl(w)
 		// Note: All w.Header() modifications must be made BEFORE this call.

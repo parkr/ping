@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"unicode"
 )
 
 func writeJsonResponse(w http.ResponseWriter, input interface{}) {
@@ -24,7 +25,10 @@ func jsonError(w http.ResponseWriter, statusCode int, message string) {
 }
 
 func sanitizeUserInput(input string) string {
-	escapedInput := strings.ReplaceAll(input, "\n", "")
-	escapedInput = strings.ReplaceAll(escapedInput, "\r", "")
-	return escapedInput
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return -1
+		}
+		return r
+	}, input)
 }
