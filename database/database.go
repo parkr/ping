@@ -1,9 +1,11 @@
 package database
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/jmoiron/sqlx"
 	_ "github.com/mattn/go-sqlite3"
@@ -29,8 +31,14 @@ const (
 	createIdxHostPathIP = `CREATE INDEX IF NOT EXISTS idx_visits_host_path_ip ON visits(host, path, ip);`
 	createIdxPath       = `CREATE INDEX IF NOT EXISTS idx_visits_path ON visits(path);`
 	checkIfSchemaExists = `SELECT COUNT(*) as does_exist FROM sqlite_master WHERE type='table' AND name='visits';`
-	insertVisit         = `INSERT INTO visits (ip, host, path, user_agent, created_at) VALUES (:ip, :host, :path, :user_agent, :created_at)`
+	insertVisit         = `INSERT INTO visits (ip, host, path, user_agent, created_at) VALUES (?, ?, ?, ?, ?)`
 	selectVisit         = `SELECT ip, host, path, user_agent, created_at FROM visits WHERE id = ?`
+)
+
+var (
+	insertStmtMu sync.RWMutex
+	insertStmtDB *sqlx.DB
+	insertStmt   *sql.Stmt
 )
 
 type TableCheck struct {
@@ -126,7 +134,7 @@ type Visit struct {
 }
 
 func (v *Visit) String() string {
-	return fmt.Sprintf("<%s | %s requested %s%s @ %s>", v.CreatedAt, v.IP, v.Host, v.Path, v.UserAgent)
+	return "<" + v.CreatedAt + " | " + v.IP + " requested " + v.Host + v.Path + " @ " + v.UserAgent + ">"
 }
 
 // Validate checks that Visit field lengths are within safe storage limits.
@@ -134,22 +142,45 @@ func (v *Visit) Validate() error {
 	if v == nil {
 		return errors.New("visit must not be nil")
 	}
-	checks := []struct {
-		field string
-		value string
-		limit int
-	}{
-		{"ip", v.IP, maxIPLength},
-		{"host", v.Host, maxHostLength},
-		{"path", v.Path, maxPathLength},
-		{"user_agent", v.UserAgent, maxUserAgentLength},
+	if len(v.IP) > maxIPLength {
+		return fmt.Errorf("ip exceeds maximum length of %d", maxIPLength)
 	}
-	for _, c := range checks {
-		if len(c.value) > c.limit {
-			return fmt.Errorf("%s exceeds maximum length of %d", c.field, c.limit)
-		}
+	if len(v.Host) > maxHostLength {
+		return fmt.Errorf("host exceeds maximum length of %d", maxHostLength)
+	}
+	if len(v.Path) > maxPathLength {
+		return fmt.Errorf("path exceeds maximum length of %d", maxPathLength)
+	}
+	if len(v.UserAgent) > maxUserAgentLength {
+		return fmt.Errorf("user_agent exceeds maximum length of %d", maxUserAgentLength)
 	}
 	return nil
+}
+
+func execInsertVisit(db *sqlx.DB, v *Visit) error {
+	insertStmtMu.RLock()
+	if insertStmtDB == db && insertStmt != nil {
+		_, err := insertStmt.Exec(v.IP, v.Host, v.Path, v.UserAgent, v.CreatedAt)
+		insertStmtMu.RUnlock()
+		return err
+	}
+	insertStmtMu.RUnlock()
+
+	insertStmtMu.Lock()
+	defer insertStmtMu.Unlock()
+	if insertStmtDB != db || insertStmt == nil {
+		stmt, err := db.Prepare(insertVisit)
+		if err != nil {
+			return err
+		}
+		if insertStmt != nil {
+			_ = insertStmt.Close()
+		}
+		insertStmtDB = db
+		insertStmt = stmt
+	}
+	_, err := insertStmt.Exec(v.IP, v.Host, v.Path, v.UserAgent, v.CreatedAt)
+	return err
 }
 
 func (v *Visit) Save(db *sqlx.DB) error {
@@ -159,6 +190,5 @@ func (v *Visit) Save(db *sqlx.DB) error {
 	if db == nil {
 		return errors.New("database must not be nil")
 	}
-	_, err := db.NamedExec(insertVisit, v)
-	return err
+	return execInsertVisit(db, v)
 }
