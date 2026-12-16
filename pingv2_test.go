@@ -218,12 +218,12 @@ func TestSubmitV2_InvalidHost(t *testing.T) {
 	handler := NewHandler([]string{"example.org"}, "")
 	handler.ServeHTTP(recorder, request)
 
-	if status := recorder.Code; status != http.StatusInternalServerError {
+	if status := recorder.Code; status != http.StatusBadRequest {
 		t.Errorf("handler returned wrong status code: got %v want %v",
-			status, http.StatusInternalServerError)
+			status, http.StatusBadRequest)
 	}
 
-	expected := "(function(){console.error(\"Couldn't parse referrer: parse \"//%5C%5C.%5C%5C!...boom!!/root\": invalid URL escape \"%5C\"\")})();"
+	expected := `(function(){console.error("invalid referrer")})();`
 	if recorder.Body.String() != expected {
 		t.Errorf("submitv2 body is not expected string %q, got: %v",
 			expected, recorder.Body.String())

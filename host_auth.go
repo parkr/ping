@@ -4,6 +4,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/parkr/ping/jsv1"
 )
@@ -11,7 +12,11 @@ import (
 func NewHostAuthMiddleware(allowedHosts []string, nextHandler http.Handler) http.Handler {
 	allowedHostsMap := make(map[string]bool, len(allowedHosts))
 	for _, allowedHost := range allowedHosts {
-		allowedHostsMap[allowedHost] = true
+		host := strings.ToLower(strings.TrimSpace(allowedHost))
+		if host == "" {
+			continue
+		}
+		allowedHostsMap[host] = true
 	}
 
 	return hostAuthMiddleware{
@@ -33,16 +38,15 @@ func (m hostAuthMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	url, err := url.Parse(referrer)
-
-	if err != nil {
+	u, err := url.Parse(referrer)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Host == "" {
 		log.Println("invalid referrer:", sanitizeUserInput(referrer))
-		jsv1.Error(w, http.StatusInternalServerError, "Couldn't parse referrer: "+err.Error())
+		jsv1.Error(w, http.StatusBadRequest, "invalid referrer")
 		return
 	}
 
-	if !m.allowedHost(url.Host) {
-		log.Println("unauthorized host:", sanitizeUserInput(url.Host))
+	if !m.allowedHost(strings.ToLower(u.Host)) {
+		log.Println("unauthorized host:", sanitizeUserInput(u.Host))
 		jsv1.Error(w, http.StatusUnauthorized, "unauthorized host")
 		return
 	}
