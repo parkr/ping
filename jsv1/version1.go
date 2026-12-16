@@ -23,5 +23,5 @@ func Error(w http.ResponseWriter, code int, err string) {
 	w.Header().Set("Content-Length", strconv.Itoa(len(content)))
 	// Note: All w.Header() modifications must be made BEFORE this call.
 	w.WriteHeader(code)
-	fmt.Fprintf(w, content)
+	fmt.Fprint(w, content)
 }
