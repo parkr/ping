@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -96,10 +97,7 @@ type StatsScript struct {
 // NewStatsScript pre-renders the /stats.js response body and Content-Length for pingBaseURL.
 func NewStatsScript(pingBaseURL string) *StatsScript {
 	escapedCountsURL := marshalCountsURL(pingBaseURL)
-	body := make([]byte, 0, len(statsJSPrefixBytes)+len(escapedCountsURL)+len(statsJSSuffixBytes))
-	body = append(body, statsJSPrefixBytes...)
-	body = append(body, escapedCountsURL...)
-	body = append(body, statsJSSuffixBytes...)
+	body := slices.Concat(statsJSPrefixBytes, escapedCountsURL, statsJSSuffixBytes)
 	return &StatsScript{
 		body:          body,
 		contentLength: strconv.Itoa(len(body)),

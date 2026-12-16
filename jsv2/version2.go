@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -49,6 +50,8 @@ const returnedJavaScriptSuffix = `
 var (
 	returnedJavaScriptPrefixBytes = []byte(returnedJavaScriptPrefix)
 	returnedJavaScriptSuffixBytes = []byte(returnedJavaScriptSuffix)
+	submitURLPrefixBytes          = []byte("new URL(")
+	submitURLSuffixBytes          = []byte(")")
 	defaultSubmitURLExprBytes     = []byte("new URL('/submit.js', window.location.origin)")
 	singleQuoteBytes              = []byte("'")
 	escapedSingleQuoteBytes       = []byte(`\u0027`)
@@ -65,11 +68,7 @@ func submitURLExpr(pingBaseURL string) []byte {
 				if bytes.IndexByte(encodedURL, '\'') >= 0 {
 					escapedURL = bytes.ReplaceAll(encodedURL, singleQuoteBytes, escapedSingleQuoteBytes)
 				}
-				expr := make([]byte, 0, len("new URL(")+len(escapedURL)+1)
-				expr = append(expr, "new URL("...)
-				expr = append(expr, escapedURL...)
-				expr = append(expr, ')')
-				return expr
+				return slices.Concat(submitURLPrefixBytes, escapedURL, submitURLSuffixBytes)
 			}
 		}
 	}
@@ -85,10 +84,7 @@ type Script struct {
 // NewScript pre-renders the v2 tracking script body and Content-Length for pingBaseURL.
 func NewScript(pingBaseURL string) *Script {
 	visitURL := submitURLExpr(pingBaseURL)
-	body := make([]byte, 0, len(returnedJavaScriptPrefixBytes)+len(visitURL)+len(returnedJavaScriptSuffixBytes))
-	body = append(body, returnedJavaScriptPrefixBytes...)
-	body = append(body, visitURL...)
-	body = append(body, returnedJavaScriptSuffixBytes...)
+	body := slices.Concat(returnedJavaScriptPrefixBytes, visitURL, returnedJavaScriptSuffixBytes)
 	return &Script{
 		body:          body,
 		contentLength: strconv.Itoa(len(body)),

@@ -3,6 +3,7 @@ package jsv1
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
 )
 
@@ -16,6 +17,8 @@ const (
 
 var (
 	returnedJavaScriptBytes = []byte(returnedJavaScript)
+	errorPrefixBytes        = []byte(errorPrefix)
+	errorSuffixBytes        = []byte(errorSuffix)
 	errorFallbackEncoded    = []byte(`"internal error"`)
 )
 
@@ -33,10 +36,7 @@ func Error(w http.ResponseWriter, code int, err string) {
 	if marshalErr != nil {
 		encoded = errorFallbackEncoded
 	}
-	content := make([]byte, 0, len(errorPrefix)+len(encoded)+len(errorSuffix))
-	content = append(content, errorPrefix...)
-	content = append(content, encoded...)
-	content = append(content, errorSuffix...)
+	content := slices.Concat(errorPrefixBytes, encoded, errorSuffixBytes)
 
 	h := w.Header()
 	h["Content-Type"] = []string{jsContentType}
