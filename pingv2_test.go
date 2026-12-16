@@ -160,6 +160,7 @@ func TestSubmitV2_MissingHost(t *testing.T) {
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("User-Agent", "go test client")
 	request.Header.Set("Referer", "https://example.org")
+	request.Header.Set("Origin", "https://example.org")
 
 	recorder := httptest.NewRecorder()
 	handler := NewHandler([]string{"example.org"}, "")
@@ -187,6 +188,7 @@ func TestSubmitV2_MissingPath(t *testing.T) {
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("User-Agent", "go test client")
 	request.Header.Set("Referer", "https://example.org")
+	request.Header.Set("Origin", "https://example.org")
 
 	recorder := httptest.NewRecorder()
 	handler := NewHandler([]string{"example.org"}, "")
@@ -239,6 +241,7 @@ func TestSubmitV2_UnauthorizedHost(t *testing.T) {
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("User-Agent", "go test client")
 	request.Header.Set("Referer", "https://example.org")
+	request.Header.Set("Origin", "https://example.org")
 
 	recorder := httptest.NewRecorder()
 	handler := NewHandler([]string{"example.org"}, "")
@@ -266,6 +269,7 @@ func TestSubmitV2_MissingUserAgent(t *testing.T) {
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("User-Agent", "") // missing
 	request.Header.Set("Referer", "https://example.org")
+	request.Header.Set("Origin", "https://example.org")
 
 	recorder := httptest.NewRecorder()
 	handler := NewHandler([]string{"example.org"}, "")
@@ -301,6 +305,7 @@ func TestSubmitV2_Success(t *testing.T) {
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("User-Agent", "go test client")
 	request.Header.Set("Referer", "https://example.org/")
+	request.Header.Set("Origin", "https://example.org")
 	request.RemoteAddr = "100.0.0.0"
 
 	recorder := httptest.NewRecorder()
@@ -357,6 +362,7 @@ func TestSubmitV2_Success_PreservesXForwardedForOverRemoteAddr(t *testing.T) {
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("User-Agent", "go test client")
 	request.Header.Set("Referer", "https://example.org/")
+	request.Header.Set("Origin", "https://example.org")
 	request.Header.Set(xForwardedForHeaderName, "100.0.12.0")
 	request.RemoteAddr = "127.0.0.1:12324"
 
@@ -415,6 +421,7 @@ func TestSubmitV2_BodyTooLarge(t *testing.T) {
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			req.Header.Set("User-Agent", "go test client")
 			req.Header.Set("Referer", "https://example.org/")
+			req.Header.Set("Origin", "https://example.org")
 
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
@@ -445,6 +452,7 @@ func TestSubmitV2_MultipartRejected(t *testing.T) {
 	req.Header.Set("Content-Type", "multipart/form-data; boundary=testbound")
 	req.Header.Set("User-Agent", "go test client")
 	req.Header.Set("Referer", "https://example.org/")
+	req.Header.Set("Origin", "https://example.org")
 
 	rec := httptest.NewRecorder()
 	handler := NewHandler([]string{"example.org"}, "")
@@ -544,6 +552,7 @@ func TestSubmitV2_ClientIPExtraction(t *testing.T) {
 			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			request.Header.Set("User-Agent", "go test client")
 			request.Header.Set("Referer", "https://example.org/")
+			request.Header.Set("Origin", "https://example.org")
 			request.RemoteAddr = tc.remoteAddr
 			for _, xff := range tc.xffHeaders {
 				request.Header.Add(xForwardedForHeaderName, xff)
