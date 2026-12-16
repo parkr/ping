@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"log"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,7 +28,99 @@ const (
 	maxBodyBytes            = 16 << 10
 )
 
+var defaultTrustedProxies = []netip.Prefix{
+	netip.MustParsePrefix("127.0.0.1/32"),
+	netip.MustParsePrefix("::1/128"),
+}
+
 var db *sqlx.DB
+
+// ParseTrustedProxies parses a comma-separated list of IP addresses or CIDRs
+// into netip.Prefix values. Empty entries are ignored; an empty input returns nil.
+func ParseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	var prefixes []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			prefix, err := netip.ParsePrefix(entry)
+			if err != nil {
+				return nil, fmt.Errorf("invalid trusted proxy CIDR %q: %w", entry, err)
+			}
+			prefixes = append(prefixes, prefix.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(entry)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxy IP %q: %w", entry, err)
+		}
+		prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return prefixes, nil
+}
+
+func parseRemoteIP(remoteAddr string) (netip.Addr, string) {
+	trimmed := strings.TrimSpace(remoteAddr)
+	if trimmed == "" {
+		return netip.Addr{}, ""
+	}
+	host := trimmed
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		host = h
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.WithZone(""), host
+	}
+	return netip.Addr{}, host
+}
+
+func isTrustedProxy(addr netip.Addr, trusted []netip.Prefix) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	for _, prefix := range trusted {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractClientIP resolves the client IP from r.RemoteAddr and, only when the
+// peer IP is within trusted, walks X-Forwarded-For right-to-left to find the
+// first untrusted valid IP.
+func extractClientIP(r *http.Request, trusted []netip.Prefix) string {
+	peerIP, fallback := parseRemoteIP(r.RemoteAddr)
+	if !peerIP.IsValid() {
+		return fallback
+	}
+	if !isTrustedProxy(peerIP, trusted) {
+		return peerIP.String()
+	}
+
+	xffValues := r.Header.Values(xForwardedForHeaderName)
+	for i := len(xffValues) - 1; i >= 0; i-- {
+		parts := strings.Split(xffValues[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			entry := strings.TrimSpace(parts[j])
+			if entry == "" {
+				return peerIP.String()
+			}
+			addr, err := netip.ParseAddr(entry)
+			if err != nil {
+				return peerIP.String()
+			}
+			addr = addr.WithZone("")
+			if !isTrustedProxy(addr, trusted) {
+				return addr.String()
+			}
+		}
+	}
+
+	return peerIP.String()
+}
 
 func Initialize(connection string) error {
 	var err error
@@ -51,21 +146,25 @@ func parseReferer(referer string) (*url.URL, error) {
 	return url.Parse(referer)
 }
 
-// ping routes to pingv1 or pingv2 depending on the version code in the form.
-func ping(w http.ResponseWriter, r *http.Request) {
+type pingHandler struct {
+	trustedProxies []netip.Prefix
+}
+
+// ServeHTTP routes to pingv1 or pingv2 depending on the version code in the form.
+func (h pingHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	version := r.FormValue("v")
 	switch version {
 	case "2":
 		pingv2(w, r)
 	default:
-		pingv1(w, r)
+		h.pingv1(w, r)
 	}
 }
 
 // pingv1 implements the referer-based logging.
-// When a request comes in, the referer and remote IP (or X-Forwarded-For)
-// are used to write the ping entry.
-func pingv1(w http.ResponseWriter, r *http.Request) {
+// When a request comes in, the referer and extracted client IP are used to
+// write the ping entry.
+func (h pingHandler) pingv1(w http.ResponseWriter, r *http.Request) {
 	parsedReferer, err := parseReferer(r.Referer())
 	if err != nil {
 		log.Printf("referer invalid (%q): %v", sanitizeUserInput(r.Referer()), err)
@@ -73,13 +172,7 @@ func pingv1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var ip string
-	if res := r.Header.Get(xForwardedForHeaderName); res != "" {
-		log.Println("Fetching IP from proxy:", sanitizeUserInput(res))
-		ip = res
-	} else {
-		ip = r.RemoteAddr
-	}
+	ip := extractClientIP(r, h.trustedProxies)
 
 	userAgent := r.Header.Get("User-Agent")
 	if userAgent == "" {
@@ -140,14 +233,12 @@ func (s submitv2Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		jsv1.Error(w, http.StatusInternalServerError, "unable to rewrite")
 		return
 	}
+	req.RemoteAddr = r.RemoteAddr
 	req.Header.Set("Referer", referer.String())
 	req.Header.Set("User-Agent", r.Header.Get("User-Agent"))
-
-	remoteAddr := r.Header.Get(xForwardedForHeaderName)
-	if remoteAddr == "" {
-		remoteAddr = r.RemoteAddr
+	for _, xff := range r.Header.Values(xForwardedForHeaderName) {
+		req.Header.Add(xForwardedForHeaderName, xff)
 	}
-	req.Header.Set(xForwardedForHeaderName, remoteAddr)
 
 	log.Printf("forwarding v2 to v1")
 
@@ -286,15 +377,24 @@ func allowMethodsMiddleware(next http.Handler, methods ...string) http.Handler {
 	})
 }
 
+// NewHandler creates an HTTP handler trusting loopback proxies (127.0.0.1/32 and
+// ::1/128) for X-Forwarded-For extraction.
 func NewHandler(allowedHosts []string, pingBaseURL string) *http.ServeMux {
+	return NewHandlerWithTrustedProxies(allowedHosts, pingBaseURL, defaultTrustedProxies)
+}
+
+// NewHandlerWithTrustedProxies creates an HTTP handler that honors
+// X-Forwarded-For headers only from peers within trustedProxies.
+func NewHandlerWithTrustedProxies(allowedHosts []string, pingBaseURL string, trustedProxies []netip.Prefix) *http.ServeMux {
+	trusted := slices.Clone(trustedProxies)
 	mux := http.NewServeMux()
 	mux.Handle("/_health", allowMethodsMiddleware(http.HandlerFunc(health), http.MethodGet, http.MethodHead))
-	pingHandler := secgpc.NewMiddleware(
+	pingMiddleware := secgpc.NewMiddleware(
 		dnt.NewMiddleware(
 			NewHostAuthMiddleware(allowedHosts,
-				http.HandlerFunc(ping))))
+				pingHandler{trustedProxies: trusted})))
 	limitedPingHandler := allowMethodsMiddleware(
-		limitBodyMiddleware(maxBodyBytes, pingHandler),
+		limitBodyMiddleware(maxBodyBytes, pingMiddleware),
 		http.MethodGet,
 	)
 	mux.Handle("/ping", limitedPingHandler)
@@ -305,7 +405,7 @@ func NewHandler(allowedHosts []string, pingBaseURL string) *http.ServeMux {
 				secgpc.NewMiddleware(
 					dnt.NewMiddleware(
 						NewHostAuthMiddleware(allowedHosts,
-							submitv2Handler{pingHandler})))),
+							submitv2Handler{pingMiddleware})))),
 			http.MethodPost))
 	mux.Handle("/submit", submitHandler)
 	mux.Handle("/submit.js", submitHandler)

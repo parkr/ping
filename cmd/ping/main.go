@@ -39,7 +39,14 @@ func main() {
 	flag.StringVar(&hostAllowlist, "hosts", "", "The hosts allowed to use this service. Comma-separated.")
 	var pingBaseURL string
 	flag.StringVar(&pingBaseURL, "baseurl", "http://localhost:"+port, "Base URL used for XHR request in stats.js")
+	var trustedProxiesFlag string
+	flag.StringVar(&trustedProxiesFlag, "trusted-proxies", "127.0.0.1/32,::1/128", "Comma-separated proxy IPs or CIDRs trusted for X-Forwarded-For (empty trusts none).")
 	flag.Parse()
+
+	trustedProxies, err := ping.ParseTrustedProxies(trustedProxiesFlag)
+	if err != nil {
+		log.Fatalf("error parsing -trusted-proxies %q: %v", trustedProxiesFlag, err)
+	}
 
 	// Opens the database, creating the schema if it is missing (idempotent).
 	// Fail loudly if that can't be done: otherwise the server listens with no
@@ -52,8 +59,9 @@ func main() {
 	log.Printf("allowing the following hosts: %v", allowedHosts)
 
 	log.Printf("base url: %q", pingBaseURL)
+	log.Printf("trusted proxies: %v", trustedProxies)
 
-	srv := newServer(binding, ping.NewHandler(allowedHosts, pingBaseURL))
+	srv := newServer(binding, ping.NewHandlerWithTrustedProxies(allowedHosts, pingBaseURL, trustedProxies))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
