@@ -397,7 +397,7 @@ func all(w http.ResponseWriter, r *http.Request) {
 
 	entries, err := analytics.ListDistinctColumn(db, thing)
 	if err != nil {
-		log.Printf("error querying distinct %s: %v", thing, err)
+		log.Printf("error querying distinct entries: %v", err)
 		jsonError(w, http.StatusInternalServerError, "unable to query analytics")
 		return
 	}
