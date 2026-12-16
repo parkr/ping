@@ -104,6 +104,31 @@ func TestRequestsDoNotTrack_EdgeCases(t *testing.T) {
 			req:    &http.Request{Header: http.Header{"Dnt": {", , "}}},
 			expect: false,
 		},
+		{
+			name:   "nil header map",
+			req:    &http.Request{},
+			expect: false,
+		},
+		{
+			name:   "empty value",
+			req:    &http.Request{Header: http.Header{"Dnt": {""}}},
+			expect: false,
+		},
+		{
+			name:   "trailing comma after 0",
+			req:    &http.Request{Header: http.Header{"Dnt": {"0,"}}},
+			expect: false,
+		},
+		{
+			name:   "leading comma before 1",
+			req:    &http.Request{Header: http.Header{"Dnt": {", 1"}}},
+			expect: true,
+		},
+		{
+			name:   "trailing comma after 1",
+			req:    &http.Request{Header: http.Header{"Dnt": {"1,"}}},
+			expect: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -220,5 +245,88 @@ func TestMiddleware_HeadersAndOptOut(t *testing.T) {
 				t.Errorf("Vary = %v, want %v", gotVary, tc.wantVary)
 			}
 		})
+	}
+}
+
+func TestCanonicalDNTHeaderKey(t *testing.T) {
+	if got := textproto.CanonicalMIMEHeaderKey(DoNotTrackHeaderName); got != canonicalDNTHeaderKey {
+		t.Fatalf("CanonicalMIMEHeaderKey(%q) = %q, want %q", DoNotTrackHeaderName, got, canonicalDNTHeaderKey)
+	}
+	if got := textproto.CanonicalMIMEHeaderKey("Vary"); got != "Vary" {
+		t.Fatalf("CanonicalMIMEHeaderKey(%q) = %q, want %q", "Vary", got, "Vary")
+	}
+	if got := textproto.CanonicalMIMEHeaderKey("Cache-Control"); got != "Cache-Control" {
+		t.Fatalf("CanonicalMIMEHeaderKey(%q) = %q, want %q", "Cache-Control", got, "Cache-Control")
+	}
+}
+
+func TestMiddleware_CacheControl(t *testing.T) {
+	tests := []struct {
+		name              string
+		preCacheControl   []string
+		wantPreserveSlice bool
+	}{
+		{
+			name:            "sets Cache-Control no-store when absent",
+			preCacheControl: nil,
+		},
+		{
+			name:              "preserves existing Cache-Control no-store",
+			preCacheControl:   []string{"no-store"},
+			wantPreserveSlice: true,
+		},
+		{
+			name:            "overwrites Cache-Control public",
+			preCacheControl: []string{"public"},
+		},
+		{
+			name:            "overwrites multi-value Cache-Control",
+			preCacheControl: []string{"no-store", "max-age=60"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := NewMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			req := httptest.NewRequest(http.MethodGet, "/ping", nil)
+			rec := httptest.NewRecorder()
+			if tc.preCacheControl != nil {
+				rec.Header()["Cache-Control"] = tc.preCacheControl
+			}
+
+			handler.ServeHTTP(rec, req)
+
+			gotCC := rec.Header().Values("Cache-Control")
+			wantCC := []string{"no-store"}
+			if !reflect.DeepEqual(gotCC, wantCC) {
+				t.Fatalf("Cache-Control = %v, want %v", gotCC, wantCC)
+			}
+			if tc.wantPreserveSlice && &gotCC[0] != &tc.preCacheControl[0] {
+				t.Fatalf("expected existing Cache-Control slice to be preserved without reallocation")
+			}
+		})
+	}
+}
+
+func TestSetDoNotTrack_FreshSlice(t *testing.T) {
+	rec1 := httptest.NewRecorder()
+	SetDoNotTrack(rec1)
+	s1 := rec1.Header()[canonicalDNTHeaderKey]
+
+	rec2 := httptest.NewRecorder()
+	SetDoNotTrack(rec2)
+	s2 := rec2.Header()[canonicalDNTHeaderKey]
+
+	s1[0] = "0"
+	if s2[0] != DoNotTrackHeaderValue {
+		t.Fatalf("mutating first response header slice affected second call: got %q, want %q", s2[0], DoNotTrackHeaderValue)
+	}
+
+	rec3 := httptest.NewRecorder()
+	SetDoNotTrack(rec3)
+	if got := rec3.Header().Get(DoNotTrackHeaderName); got != DoNotTrackHeaderValue {
+		t.Fatalf("mutating earlier slice affected subsequent call: got %q, want %q", got, DoNotTrackHeaderValue)
 	}
 }
