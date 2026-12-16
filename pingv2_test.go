@@ -13,6 +13,7 @@ import (
 	"github.com/parkr/ping/analytics"
 	"github.com/parkr/ping/database"
 	"github.com/parkr/ping/dnt"
+	"github.com/parkr/ping/jsv2"
 	"github.com/parkr/ping/secgpc"
 )
 
@@ -892,5 +893,32 @@ func TestSubmitV2_DirectEmptyReferer(t *testing.T) {
 	if recorder.Body.String() != expected {
 		t.Errorf("submitv2 body is not expected string %q, got: %v",
 			expected, recorder.Body.String())
+	}
+}
+
+func TestPingHandler_GetV2FastPathUsesPrecomputedScript(t *testing.T) {
+	req, err := http.NewRequest(http.MethodGet, "/ping?v=2", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := pingHandler{
+		pingBaseURL: "https://fallback.example.org",
+		v2Script:    jsv2.NewScript("https://precomputed.example.org"),
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	assertStatusCode(t, rec, http.StatusOK)
+	if body := rec.Body.String(); !strings.Contains(body, "https://precomputed.example.org/submit.js") || strings.Contains(body, "fallback.example.org") {
+		t.Fatalf("expected GET /ping?v=2 fast path to use precomputed v2Script, got:\n%s", body)
+	}
+
+	fallbackHandler := pingHandler{pingBaseURL: "https://fallback.example.org"}
+	fallbackRec := httptest.NewRecorder()
+	fallbackHandler.ServeHTTP(fallbackRec, req)
+	assertStatusCode(t, fallbackRec, http.StatusOK)
+	if body := fallbackRec.Body.String(); !strings.Contains(body, "https://fallback.example.org/submit.js") {
+		t.Fatalf("expected fallback to pingBaseURL when v2Script is nil, got:\n%s", body)
 	}
 }
