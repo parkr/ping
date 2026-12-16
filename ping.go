@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/parkr/ping/analytics"
@@ -26,6 +28,7 @@ import (
 const (
 	xForwardedForHeaderName = "X-Forwarded-For"
 	maxBodyBytes            = 16 << 10
+	maxSubmitPathLength     = 2048
 )
 
 var defaultTrustedProxies = []netip.Prefix{
@@ -172,7 +175,11 @@ func (h pingHandler) pingv1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := extractClientIP(r, h.trustedProxies)
+	recordVisit(w, r, parsedReferer.Host, parsedReferer.Path, h.trustedProxies)
+}
+
+func recordVisit(w http.ResponseWriter, r *http.Request, host, path string, trustedProxies []netip.Prefix) {
+	ip := extractClientIP(r, trustedProxies)
 
 	userAgent := r.Header.Get("User-Agent")
 	if userAgent == "" {
@@ -188,16 +195,14 @@ func (h pingHandler) pingv1(w http.ResponseWriter, r *http.Request) {
 
 	visit := &database.Visit{
 		IP:        sanitizeUserInput(ip),
-		Host:      sanitizeUserInput(parsedReferer.Host),
-		Path:      sanitizeUserInput(parsedReferer.Path),
+		Host:      sanitizeUserInput(host),
+		Path:      sanitizeUserInput(path),
 		UserAgent: sanitizeUserInput(userAgent),
 		CreatedAt: time.Now().UTC().Format(database.SQLDateTimeFormat),
 	}
 	log.Println("Logging visit:", sanitizeUserInput(visit.String()))
 
-	err = visit.Save(db)
-
-	if err != nil {
+	if err := visit.Save(db); err != nil {
 		log.Println("Error saving to db:", err)
 		jsv1.Error(w, http.StatusInternalServerError, err.Error())
 		return
@@ -213,12 +218,40 @@ func pingv2(w http.ResponseWriter, _ *http.Request) {
 	jsv2.Write(w, http.StatusOK)
 }
 
-type submitv2Handler struct {
-	nextHandler http.Handler
+func isValidHost(host string) bool {
+	if host == "" || !utf8.ValidString(host) {
+		return false
+	}
+	for _, r := range host {
+		if r == '/' || r == '\\' || r == '?' || r == '#' || r == '@' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	u, err := url.Parse("https://" + host)
+	if err != nil {
+		return false
+	}
+	return u.User == nil && u.Host == host && u.Path == "" && u.RawQuery == "" && u.Fragment == ""
 }
 
-// submitv2 takes an XHR request with the host & path in the form and rewrites
-// as a pingv1 request using the referer.
+func isValidPath(path string) bool {
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || len(path) > maxSubmitPathLength {
+		return false
+	}
+	for _, r := range path {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+type submitv2Handler struct {
+	trustedProxies []netip.Prefix
+}
+
+// submitv2Handler validates the submitted host and path against the outer Referer
+// and records the visit directly.
 func (s submitv2Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host := r.FormValue("host")
 	path := r.FormValue("path")
@@ -226,27 +259,35 @@ func (s submitv2Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		jsv1.Error(w, http.StatusBadRequest, "missing param")
 		return
 	}
-	scheme := "https"
-	if parsedReferer, err := url.Parse(r.Referer()); err == nil && (parsedReferer.Scheme == "http" || parsedReferer.Scheme == "https") {
-		scheme = parsedReferer.Scheme
-	}
-	referer := url.URL{Scheme: scheme, Host: host, Path: path}
-
-	req, err := http.NewRequest(http.MethodGet, "/ping.js", nil)
-	if err != nil {
-		jsv1.Error(w, http.StatusInternalServerError, "unable to rewrite")
+	if !isValidHost(host) {
+		log.Printf("invalid host: %q", sanitizeUserInput(host))
+		jsv1.Error(w, http.StatusBadRequest, "invalid host")
 		return
 	}
-	req.RemoteAddr = r.RemoteAddr
-	req.Header.Set("Referer", referer.String())
-	req.Header.Set("User-Agent", r.Header.Get("User-Agent"))
-	for _, xff := range r.Header.Values(xForwardedForHeaderName) {
-		req.Header.Add(xForwardedForHeaderName, xff)
+	if !isValidPath(path) {
+		log.Printf("invalid path: %q", sanitizeUserInput(path))
+		jsv1.Error(w, http.StatusBadRequest, "invalid path")
+		return
 	}
 
-	log.Printf("forwarding v2 to v1")
+	outerReferer, err := parseReferer(r.Referer())
+	if err != nil {
+		log.Printf("referer invalid (%q): %v", sanitizeUserInput(r.Referer()), err)
+		jsv1.Error(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if (outerReferer.Scheme != "http" && outerReferer.Scheme != "https") || outerReferer.User != nil || outerReferer.Host == "" {
+		log.Println("invalid referrer:", sanitizeUserInput(r.Referer()))
+		jsv1.Error(w, http.StatusBadRequest, "invalid referrer")
+		return
+	}
+	if !strings.EqualFold(host, outerReferer.Host) {
+		log.Println("unauthorized host:", sanitizeUserInput(host))
+		jsv1.Error(w, http.StatusUnauthorized, "unauthorized host")
+		return
+	}
 
-	s.nextHandler.ServeHTTP(w, req)
+	recordVisit(w, r, host, path, s.trustedProxies)
 }
 
 func counts(w http.ResponseWriter, r *http.Request) {
@@ -409,7 +450,7 @@ func NewHandlerWithTrustedProxies(allowedHosts []string, pingBaseURL string, tru
 				secgpc.NewMiddleware(
 					dnt.NewMiddleware(
 						NewHostAuthMiddleware(allowedHosts,
-							submitv2Handler{pingMiddleware})))),
+							submitv2Handler{trustedProxies: trusted})))),
 			http.MethodPost))
 	mux.Handle("/submit", submitHandler)
 	mux.Handle("/submit.js", submitHandler)

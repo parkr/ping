@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -224,11 +225,13 @@ func TestSubmitV2_InvalidHost(t *testing.T) {
 			status, http.StatusBadRequest)
 	}
 
-	expected := `(function(){console.error("invalid referrer")})();`
+	expected := `(function(){console.error("invalid host")})();`
 	if recorder.Body.String() != expected {
 		t.Errorf("submitv2 body is not expected string %q, got: %v",
 			expected, recorder.Body.String())
 	}
+
+	verifyCorsHeaders(t, recorder, "https://example.org")
 }
 
 func TestSubmitV2_UnauthorizedHost(t *testing.T) {
@@ -569,5 +572,250 @@ func TestSubmitV2_ClientIPExtraction(t *testing.T) {
 				t.Errorf("visit.IP = %q, want %q", visit.IP, tc.wantIP)
 			}
 		})
+	}
+}
+
+func TestSubmitV2_CrossTenantSpoofing(t *testing.T) {
+	origDB := db
+	testDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("unexpected error initializing database: %+v", err)
+	}
+	db = testDB
+	defer func() {
+		_ = testDB.Close()
+		db = origDB
+	}()
+
+	request, err := http.NewRequest("POST", "/submit.js", strings.NewReader("host=site-b.org&path=/root"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("User-Agent", "go test client")
+	request.Header.Set("Referer", "https://site-a.org/")
+
+	recorder := httptest.NewRecorder()
+	handler := NewHandler([]string{"site-a.org", "site-b.org"}, "")
+	handler.ServeHTTP(recorder, request)
+
+	assertStatusCode(t, recorder, http.StatusUnauthorized)
+
+	expected := `(function(){console.error("unauthorized host")})();`
+	if recorder.Body.String() != expected {
+		t.Errorf("submitv2 body is not expected string %q, got: %v",
+			expected, recorder.Body.String())
+	}
+
+	verifyCorsHeaders(t, recorder, "https://site-a.org")
+
+	views, err := analytics.ViewsForHostPath(db, "site-b.org", "/root")
+	if err != nil {
+		t.Fatalf("unexpected error querying views: %+v", err)
+	}
+	if views != 0 {
+		t.Errorf("expected 0 views for spoofed host site-b.org, got %d", views)
+	}
+}
+
+func TestSubmitV2_CaseInsensitiveHostMatch(t *testing.T) {
+	origDB := db
+	testDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("unexpected error initializing database: %+v", err)
+	}
+	db = testDB
+	defer func() {
+		_ = testDB.Close()
+		db = origDB
+	}()
+
+	request, err := http.NewRequest("POST", "/submit.js", strings.NewReader("host=EXAMPLE.ORG&path=/case"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("User-Agent", "go test client")
+	request.Header.Set("Referer", "https://example.org/")
+
+	recorder := httptest.NewRecorder()
+	handler := NewHandler([]string{"example.org"}, "")
+	handler.ServeHTTP(recorder, request)
+
+	assertStatusCode(t, recorder, http.StatusCreated)
+	expected := `(function(){})();`
+	if recorder.Body.String() != expected {
+		t.Errorf("submitv2 body is not expected string %q, got: %v",
+			expected, recorder.Body.String())
+	}
+}
+
+func TestSubmitV2_HostPortMismatch(t *testing.T) {
+	request, err := http.NewRequest("POST", "/submit.js", strings.NewReader("host=example.org:8080&path=/root"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("User-Agent", "go test client")
+	request.Header.Set("Referer", "https://example.org/")
+
+	recorder := httptest.NewRecorder()
+	handler := NewHandler([]string{"example.org"}, "")
+	handler.ServeHTTP(recorder, request)
+
+	assertStatusCode(t, recorder, http.StatusUnauthorized)
+
+	expected := `(function(){console.error("unauthorized host")})();`
+	if recorder.Body.String() != expected {
+		t.Errorf("submitv2 body is not expected string %q, got: %v",
+			expected, recorder.Body.String())
+	}
+}
+
+func TestSubmitV2_AuthoritySmuggling(t *testing.T) {
+	tests := []struct {
+		name string
+		host string
+	}{
+		{name: "userinfo @", host: "example.org@evil.com"},
+		{name: "query ?", host: "example.org?a=1"},
+		{name: "fragment #", host: "example.org#frag"},
+		{name: "path /", host: "example.org/evil"},
+		{name: "backslash", host: `example.org\evil`},
+		{name: "whitespace space", host: "example.org evil"},
+		{name: "whitespace tab", host: "example.org\tevil"},
+		{name: "control newline", host: "example.org\n"},
+		{name: "control nul", host: "example.org\x00"},
+		{name: "percent-encoded @", host: "example.org%40evil.com"},
+		{name: "percent-encoded /", host: "example.org%2fevil"},
+		{name: "invalid UTF-8", host: "example.org\xff"},
+		{name: "invalid port", host: "example.org:notaport"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			form := url.Values{}
+			form.Set("host", tc.host)
+			form.Set("path", "/root")
+
+			request, err := http.NewRequest("POST", "/submit.js", strings.NewReader(form.Encode()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			request.Header.Set("User-Agent", "go test client")
+			request.Header.Set("Referer", "https://example.org/")
+
+			recorder := httptest.NewRecorder()
+			handler := NewHandler([]string{"example.org"}, "")
+			handler.ServeHTTP(recorder, request)
+
+			assertStatusCode(t, recorder, http.StatusBadRequest)
+
+			expected := `(function(){console.error("invalid host")})();`
+			if recorder.Body.String() != expected {
+				t.Errorf("submitv2 body is not expected string %q, got: %v",
+					expected, recorder.Body.String())
+			}
+
+			verifyCorsHeaders(t, recorder, "https://example.org")
+		})
+	}
+}
+
+func TestSubmitV2_InvalidPath(t *testing.T) {
+	tests := []struct {
+		name string
+		path string
+	}{
+		{name: "relative path", path: "relative"},
+		{name: "protocol-relative path", path: "//evil.com/x"},
+		{name: "triple-slash path", path: "///evil.com/x"},
+		{name: "carriage return", path: "/bad\rpath"},
+		{name: "newline", path: "/bad\npath"},
+		{name: "nul byte", path: "/bad\x00path"},
+		{name: "tab control char", path: "/bad\tpath"},
+		{name: "exceeds max length", path: "/" + strings.Repeat("a", maxSubmitPathLength)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			form := url.Values{}
+			form.Set("host", "example.org")
+			form.Set("path", tc.path)
+
+			request, err := http.NewRequest("POST", "/submit.js", strings.NewReader(form.Encode()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			request.Header.Set("User-Agent", "go test client")
+			request.Header.Set("Referer", "https://example.org/")
+
+			recorder := httptest.NewRecorder()
+			handler := NewHandler([]string{"example.org"}, "")
+			handler.ServeHTTP(recorder, request)
+
+			assertStatusCode(t, recorder, http.StatusBadRequest)
+
+			expected := `(function(){console.error("invalid path")})();`
+			if recorder.Body.String() != expected {
+				t.Errorf("submitv2 body is not expected string %q, got: %v",
+					expected, recorder.Body.String())
+			}
+
+			verifyCorsHeaders(t, recorder, "https://example.org")
+		})
+	}
+}
+
+func TestSubmitV2_MaxPathLengthAllowed(t *testing.T) {
+	origDB := db
+	testDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("unexpected error initializing database: %+v", err)
+	}
+	db = testDB
+	defer func() {
+		_ = testDB.Close()
+		db = origDB
+	}()
+
+	maxPath := "/" + strings.Repeat("a", maxSubmitPathLength-1)
+	form := url.Values{}
+	form.Set("host", "example.org")
+	form.Set("path", maxPath)
+
+	request, err := http.NewRequest("POST", "/submit.js", strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("User-Agent", "go test client")
+	request.Header.Set("Referer", "https://example.org/")
+
+	recorder := httptest.NewRecorder()
+	handler := NewHandler([]string{"example.org"}, "")
+	handler.ServeHTTP(recorder, request)
+
+	assertStatusCode(t, recorder, http.StatusCreated)
+}
+
+func TestSubmitV2_DirectEmptyReferer(t *testing.T) {
+	request, err := http.NewRequest("POST", "/submit.js", strings.NewReader("host=example.org&path=/root"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("User-Agent", "go test client")
+
+	recorder := httptest.NewRecorder()
+	submitv2Handler{}.ServeHTTP(recorder, request)
+
+	assertStatusCode(t, recorder, http.StatusBadRequest)
+	expected := `(function(){console.error("referer is empty")})();`
+	if recorder.Body.String() != expected {
+		t.Errorf("submitv2 body is not expected string %q, got: %v",
+			expected, recorder.Body.String())
 	}
 }
