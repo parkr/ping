@@ -1,14 +1,15 @@
 package jsv1
 
 import (
+	"bytes"
 	"encoding/json"
-	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 )
 
-const statsJS = `
+const statsJSPrefix = `
 /**
  * Fetch ping stats and write in a site-customizable way.
  *
@@ -42,7 +43,9 @@ function fetchPingStats(document, callback) {
 	const countsURLSearchParams = new URLSearchParams()
 	countsURLSearchParams.append('host', document.location.hostname)
 	countsURLSearchParams.append('path', document.location.pathname)
-	const countsURL = new URL(__COUNTS_URL__)
+	const countsURL = new URL(`
+
+const statsJSSuffix = `)
 	countsURL.search = "?" + countsURLSearchParams.toString()
 	httpRequest.open('GET', countsURL.toString(), true);
 	httpRequest.send();
@@ -66,16 +69,60 @@ function fetchPingStats(document, callback) {
 })()
 `
 
-func WriteStats(w http.ResponseWriter, pingBaseURL string) {
+var (
+	statsJSPrefixBytes      = []byte(statsJSPrefix)
+	statsJSSuffixBytes      = []byte(statsJSSuffix)
+	countsURLFallbackBytes  = []byte(`"/counts"`)
+	singleQuoteBytes        = []byte("'")
+	escapedSingleQuoteBytes = []byte(`\u0027`)
+)
+
+func marshalCountsURL(pingBaseURL string) []byte {
 	countsURL, err := json.Marshal(strings.TrimRight(pingBaseURL, "/") + "/counts")
 	if err != nil {
-		countsURL = []byte(`"/counts"`)
+		return countsURLFallbackBytes
 	}
-	escapedCountsURL := strings.ReplaceAll(string(countsURL), "'", `\u0027`)
-	body := strings.Replace(statsJS, "__COUNTS_URL__", escapedCountsURL, 1)
-	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	if bytes.IndexByte(countsURL, '\'') >= 0 {
+		return bytes.ReplaceAll(countsURL, singleQuoteBytes, escapedSingleQuoteBytes)
+	}
+	return countsURL
+}
+
+// StatsScript holds a pre-rendered /stats.js response for a fixed ping base URL.
+type StatsScript struct {
+	body          []byte
+	contentLength string
+}
+
+// NewStatsScript pre-renders the /stats.js response body and Content-Length for pingBaseURL.
+func NewStatsScript(pingBaseURL string) *StatsScript {
+	escapedCountsURL := marshalCountsURL(pingBaseURL)
+	body := slices.Concat(statsJSPrefixBytes, escapedCountsURL, statsJSSuffixBytes)
+	return &StatsScript{
+		body:          body,
+		contentLength: strconv.Itoa(len(body)),
+	}
+}
+
+// Write writes the pre-rendered /stats.js response headers and body to w.
+func (s *StatsScript) Write(w http.ResponseWriter) {
+	h := w.Header()
+	h["Content-Type"] = []string{jsContentType}
+	h["Content-Length"] = []string{s.contentLength}
 	// Note: All w.Header() modifications must be made BEFORE this call.
 	w.WriteHeader(http.StatusOK)
-	io.WriteString(w, body)
+	w.Write(s.body)
+}
+
+func WriteStats(w http.ResponseWriter, pingBaseURL string) {
+	escapedCountsURL := marshalCountsURL(pingBaseURL)
+	contentLength := len(statsJSPrefixBytes) + len(escapedCountsURL) + len(statsJSSuffixBytes)
+	h := w.Header()
+	h["Content-Type"] = []string{jsContentType}
+	h["Content-Length"] = []string{strconv.Itoa(contentLength)}
+	// Note: All w.Header() modifications must be made BEFORE this call.
+	w.WriteHeader(http.StatusOK)
+	w.Write(statsJSPrefixBytes)
+	w.Write(escapedCountsURL)
+	w.Write(statsJSSuffixBytes)
 }

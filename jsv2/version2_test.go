@@ -1,13 +1,44 @@
 package jsv2
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 )
+
+type headerOrderRecorder struct {
+	*httptest.ResponseRecorder
+	wroteHeader bool
+	wroteBody   bool
+	headerFirst bool
+}
+
+func newHeaderOrderRecorder() *headerOrderRecorder {
+	return &headerOrderRecorder{ResponseRecorder: httptest.NewRecorder()}
+}
+
+func (r *headerOrderRecorder) WriteHeader(code int) {
+	if !r.wroteBody {
+		r.headerFirst = true
+	}
+	r.wroteHeader = true
+	r.ResponseRecorder.WriteHeader(code)
+}
+
+func (r *headerOrderRecorder) Write(b []byte) (int, error) {
+	r.wroteBody = true
+	return r.ResponseRecorder.Write(b)
+}
+
+func (r *headerOrderRecorder) WriteString(s string) (int, error) {
+	r.wroteBody = true
+	return r.ResponseRecorder.WriteString(s)
+}
 
 func assertValidJSResponseHeaders(t *testing.T, recorder *httptest.ResponseRecorder, wantCode int) {
 	t.Helper()
@@ -209,4 +240,86 @@ func TestWrite_CustomStatusCode(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	Write(recorder, http.StatusCreated, "https://analytics.example.net")
 	assertValidJSResponseHeaders(t, recorder, http.StatusCreated)
+}
+
+func TestScriptMatchesWrite(t *testing.T) {
+	tests := []struct {
+		name        string
+		pingBaseURL string
+		code        int
+	}{
+		{
+			name:        "empty base url",
+			pingBaseURL: "",
+			code:        http.StatusOK,
+		},
+		{
+			name:        "whitespace base url",
+			pingBaseURL: "   \t\n ",
+			code:        http.StatusOK,
+		},
+		{
+			name:        "slash only base url",
+			pingBaseURL: "/",
+			code:        http.StatusOK,
+		},
+		{
+			name:        "standard base url",
+			pingBaseURL: "https://ping.example.org",
+			code:        http.StatusOK,
+		},
+		{
+			name:        "path prefix and trailing slashes with custom status",
+			pingBaseURL: "https://analytics.example.net/ping///",
+			code:        http.StatusCreated,
+		},
+		{
+			name:        "single and double quotes",
+			pingBaseURL: `https://analytics.example.net/a'b"c`,
+			code:        http.StatusOK,
+		},
+		{
+			name:        "adversarial xss script tag quotes and line separators",
+			pingBaseURL: "https://evil.example.com/</script>'\"\u2028\u2029",
+			code:        http.StatusOK,
+		},
+		{
+			name:        "percent sequences and multibyte utf8",
+			pingBaseURL: "https://analytics.example.net/café/%20path%s",
+			code:        http.StatusOK,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			recLegacy := newHeaderOrderRecorder()
+			Write(recLegacy, tc.code, tc.pingBaseURL)
+			if !recLegacy.wroteHeader || !recLegacy.headerFirst {
+				t.Fatalf("Write did not write headers before body (wroteHeader=%v, headerFirst=%v)", recLegacy.wroteHeader, recLegacy.headerFirst)
+			}
+			assertValidJSResponseHeaders(t, recLegacy.ResponseRecorder, tc.code)
+
+			script := NewScript(tc.pingBaseURL)
+			for attempt := 0; attempt < 2; attempt++ {
+				recScript := newHeaderOrderRecorder()
+				script.Write(recScript, tc.code)
+				if !recScript.wroteHeader || !recScript.headerFirst {
+					t.Fatalf("attempt %d: Script.Write did not write headers before body (wroteHeader=%v, headerFirst=%v)", attempt, recScript.wroteHeader, recScript.headerFirst)
+				}
+				assertValidJSResponseHeaders(t, recScript.ResponseRecorder, tc.code)
+
+				if !bytes.Equal(recScript.Body.Bytes(), recLegacy.Body.Bytes()) {
+					t.Errorf("attempt %d: Script.Write body differs from Write:\ngot:\n%s\nwant:\n%s", attempt, recScript.Body.String(), recLegacy.Body.String())
+				}
+				if !reflect.DeepEqual(recScript.Result().Header, recLegacy.Result().Header) {
+					t.Errorf("attempt %d: Script.Write headers = %v, want %v", attempt, recScript.Result().Header, recLegacy.Result().Header)
+				}
+				for _, forbidden := range []string{"</script>", "\u2028", "\u2029"} {
+					if strings.Contains(recScript.Body.String(), forbidden) {
+						t.Errorf("attempt %d: body unexpectedly contains %q", attempt, forbidden)
+					}
+				}
+			}
+		})
+	}
 }
