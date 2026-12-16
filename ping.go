@@ -81,6 +81,16 @@ func parseRemoteIP(remoteAddr string) (netip.Addr, string) {
 	return netip.Addr{}, host
 }
 
+func formatCanonicalIP(addr netip.Addr, raw string) string {
+	// netip.ParseAddr rejects whitespace, zones, and leading zeros on IPv4, so
+	// raw is already canonical for IPv4; IPv6 still formats via addr.String()
+	// to apply RFC 5952 compression and reflect WithZone("").
+	if addr.Is4() {
+		return raw
+	}
+	return addr.String()
+}
+
 func isTrustedProxy(addr netip.Addr, trusted []netip.Prefix) bool {
 	if !addr.IsValid() {
 		return false
@@ -102,29 +112,40 @@ func extractClientIP(r *http.Request, trusted []netip.Prefix) string {
 		return fallback
 	}
 	if !isTrustedProxy(peerIP, trusted) {
-		return peerIP.String()
+		return formatCanonicalIP(peerIP, fallback)
 	}
 
-	xffValues := r.Header.Values(xForwardedForHeaderName)
+	xffValues := r.Header[xForwardedForHeaderName]
 	for i := len(xffValues) - 1; i >= 0; i-- {
-		parts := strings.Split(xffValues[i], ",")
-		for j := len(parts) - 1; j >= 0; j-- {
-			entry := strings.TrimSpace(parts[j])
+		rem := xffValues[i]
+		for {
+			comma := strings.LastIndexByte(rem, ',')
+			var segment string
+			if comma >= 0 {
+				segment = rem[comma+1:]
+				rem = rem[:comma]
+			} else {
+				segment = rem
+			}
+			entry := strings.TrimSpace(segment)
 			if entry == "" {
-				return peerIP.String()
+				return formatCanonicalIP(peerIP, fallback)
 			}
 			addr, err := netip.ParseAddr(entry)
 			if err != nil {
-				return peerIP.String()
+				return formatCanonicalIP(peerIP, fallback)
 			}
 			addr = addr.WithZone("")
 			if !isTrustedProxy(addr, trusted) {
-				return addr.String()
+				return formatCanonicalIP(addr, entry)
+			}
+			if comma < 0 {
+				break
 			}
 		}
 	}
 
-	return peerIP.String()
+	return formatCanonicalIP(peerIP, fallback)
 }
 
 func Initialize(connection string) error {
@@ -159,6 +180,16 @@ type pingHandler struct {
 
 // ServeHTTP routes to pingv1 or pingv2 depending on the version code in the form.
 func (h pingHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.Form == nil {
+		switch r.URL.RawQuery {
+		case "":
+			h.pingv1(w, r)
+			return
+		case "v=2":
+			pingv2(w, r, h.pingBaseURL)
+			return
+		}
+	}
 	version := r.FormValue("v")
 	switch version {
 	case "2":
@@ -176,14 +207,20 @@ func (h pingHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // When a request comes in, the referer and extracted client IP are used to
 // write the ping entry.
 func (h pingHandler) pingv1(w http.ResponseWriter, r *http.Request) {
-	parsedReferer, err := parseReferer(r.Referer())
-	if err != nil {
-		log.Printf("referer invalid (%q): %v", sanitizeUserInput(r.Referer()), err)
-		jsv1.Error(w, http.StatusBadRequest, "invalid referrer")
-		return
+	referer := r.Referer()
+	host, path, ok := parseHTTPReferer(referer)
+	if !ok {
+		parsedReferer, err := parseReferer(referer)
+		if err != nil {
+			log.Printf("referer invalid (%q): %v", sanitizeUserInput(referer), err)
+			jsv1.Error(w, http.StatusBadRequest, "invalid referrer")
+			return
+		}
+		host = parsedReferer.Host
+		path = parsedReferer.Path
 	}
 
-	recordVisit(w, r, parsedReferer.Host, parsedReferer.Path, h.trustedProxies)
+	recordVisit(w, r, host, path, h.trustedProxies)
 }
 
 func recordVisit(w http.ResponseWriter, r *http.Request, host, path string, trustedProxies []netip.Prefix) {
@@ -208,7 +245,7 @@ func recordVisit(w http.ResponseWriter, r *http.Request, host, path string, trus
 		UserAgent: sanitizeUserInput(userAgent),
 		CreatedAt: time.Now().UTC().Format(database.SQLDateTimeFormat),
 	}
-	log.Println("Logging visit:", sanitizeUserInput(visit.String()))
+	log.Println("Logging visit:", visit.String())
 
 	if err := visit.Save(db); err != nil {
 		log.Printf("error saving visit to db: %v", err)
@@ -227,7 +264,39 @@ func pingv2(w http.ResponseWriter, _ *http.Request, pingBaseURL string) {
 }
 
 func isValidHost(host string) bool {
-	if host == "" || !utf8.ValidString(host) {
+	if host == "" {
+		return false
+	}
+
+	colonIdx := -1
+	fast := true
+	for i := 0; i < len(host); i++ {
+		b := host[i]
+		if b == '/' || b == '\\' || b == '?' || b == '#' || b == '@' || b < 0x20 || b == 0x7f || b == ' ' {
+			return false
+		}
+		if b >= 0x80 {
+			fast = false
+			break
+		}
+		if colonIdx < 0 {
+			if b == ':' {
+				if i == 0 {
+					fast = false
+				}
+				colonIdx = i
+			} else if !isValidHostLabelByte(b) {
+				fast = false
+			}
+		} else if b < '0' || b > '9' {
+			fast = false
+		}
+	}
+	if fast && (colonIdx < 0 || colonIdx < len(host)-1) {
+		return true
+	}
+
+	if !utf8.ValidString(host) {
 		return false
 	}
 	for _, r := range host {
@@ -243,12 +312,21 @@ func isValidHost(host string) bool {
 }
 
 func isValidPath(path string) bool {
-	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || len(path) > maxSubmitPathLength {
+	if len(path) == 0 || path[0] != '/' || len(path) > maxSubmitPathLength || (len(path) > 1 && path[1] == '/') {
 		return false
 	}
-	for _, r := range path {
-		if unicode.IsControl(r) {
-			return false
+	for i := 1; i < len(path); i++ {
+		b := path[i]
+		if uint8(b-0x20) >= 0x5f {
+			if b < 0x80 {
+				return false
+			}
+			for _, r := range path[i:] {
+				if unicode.IsControl(r) {
+					return false
+				}
+			}
+			return true
 		}
 	}
 	return true
@@ -278,18 +356,23 @@ func (s submitv2Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	outerReferer, err := parseReferer(r.Referer())
-	if err != nil {
-		log.Printf("referer invalid (%q): %v", sanitizeUserInput(r.Referer()), err)
-		jsv1.Error(w, http.StatusBadRequest, "invalid referrer")
-		return
+	referer := r.Referer()
+	refHost, _, ok := parseHTTPReferer(referer)
+	if !ok {
+		outerReferer, err := parseReferer(referer)
+		if err != nil {
+			log.Printf("referer invalid (%q): %v", sanitizeUserInput(referer), err)
+			jsv1.Error(w, http.StatusBadRequest, "invalid referrer")
+			return
+		}
+		if (outerReferer.Scheme != "http" && outerReferer.Scheme != "https") || outerReferer.User != nil || outerReferer.Host == "" {
+			log.Println("invalid referrer:", sanitizeUserInput(referer))
+			jsv1.Error(w, http.StatusBadRequest, "invalid referrer")
+			return
+		}
+		refHost = outerReferer.Host
 	}
-	if (outerReferer.Scheme != "http" && outerReferer.Scheme != "https") || outerReferer.User != nil || outerReferer.Host == "" {
-		log.Println("invalid referrer:", sanitizeUserInput(r.Referer()))
-		jsv1.Error(w, http.StatusBadRequest, "invalid referrer")
-		return
-	}
-	if !strings.EqualFold(host, outerReferer.Host) {
+	if !strings.EqualFold(host, refHost) {
 		log.Println("unauthorized host:", sanitizeUserInput(host))
 		jsv1.Error(w, http.StatusUnauthorized, "unauthorized host")
 		return
@@ -472,12 +555,17 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 func limitBodyMiddleware(maxBytes int64, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if ct := r.Header.Get("Content-Type"); ct != "" {
-			mediaType, _, err := mime.ParseMediaType(ct)
 			rawType, _, _ := strings.Cut(ct, ";")
-			if (err == nil && mediaType == "multipart/form-data") ||
-				strings.EqualFold(strings.TrimSpace(rawType), "multipart/form-data") {
+			trimmed := strings.TrimSpace(rawType)
+			if strings.EqualFold(trimmed, "multipart/form-data") {
 				http.Error(w, http.StatusText(http.StatusUnsupportedMediaType), http.StatusUnsupportedMediaType)
 				return
+			}
+			if trimmed != "application/x-www-form-urlencoded" && trimmed != "application/json" && trimmed != "text/plain" {
+				if mediaType, _, err := mime.ParseMediaType(ct); err == nil && mediaType == "multipart/form-data" {
+					http.Error(w, http.StatusText(http.StatusUnsupportedMediaType), http.StatusUnsupportedMediaType)
+					return
+				}
 			}
 		}
 
@@ -486,15 +574,17 @@ func limitBodyMiddleware(maxBytes int64, next http.Handler) http.Handler {
 			return
 		}
 
-		if r.Body != nil {
+		if r.Body != nil && r.Body != http.NoBody {
 			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 		}
 
-		if err := r.ParseForm(); err != nil {
-			var maxBytesErr *http.MaxBytesError
-			if errors.As(err, &maxBytesErr) {
-				http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
-				return
+		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch {
+			if err := r.ParseForm(); err != nil {
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(err, &maxBytesErr) {
+					http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+					return
+				}
 			}
 		}
 
