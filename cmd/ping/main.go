@@ -41,6 +41,8 @@ func main() {
 	flag.StringVar(&pingBaseURL, "baseurl", "http://localhost:"+port, "Base URL used for XHR request in stats.js")
 	var trustedProxiesFlag string
 	flag.StringVar(&trustedProxiesFlag, "trusted-proxies", "127.0.0.1/32,::1/128", "Comma-separated proxy IPs or CIDRs trusted for X-Forwarded-For (empty trusts none).")
+	var adminToken string
+	flag.StringVar(&adminToken, "admin-token", os.Getenv("PING_ADMIN_TOKEN"), "Admin bearer token required for /all; disabled if empty.")
 	flag.Parse()
 
 	trustedProxies, err := ping.ParseTrustedProxies(trustedProxiesFlag)
@@ -64,7 +66,7 @@ func main() {
 	log.Printf("base url: %q", pingBaseURL)
 	log.Printf("trusted proxies: %v", trustedProxies)
 
-	srv := newServer(binding, ping.NewHandlerWithTrustedProxies(allowedHosts, pingBaseURL, trustedProxies))
+	srv := newServer(binding, ping.NewHandlerWithAdminTokenAndTrustedProxies(allowedHosts, pingBaseURL, adminToken, trustedProxies))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

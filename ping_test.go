@@ -2,6 +2,7 @@ package ping
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -260,35 +261,221 @@ func TestCountsValid(t *testing.T) {
 
 }
 
-func TestAllOptionsPreflight(t *testing.T) {
-	request, err := http.NewRequest(http.MethodOptions, "/all", nil)
+func TestCountsUnauthorizedHost(t *testing.T) {
+	cases := []struct {
+		name         string
+		allowedHosts []string
+		form         string
+	}{
+		{
+			name:         "unallowed host",
+			allowedHosts: []string{"example.org"},
+			form:         "path=/root&host=evil.org",
+		},
+		{
+			name:         "empty allowlist ignores empty strings",
+			allowedHosts: []string{"", " "},
+			form:         "path=/root&host=example.org",
+		},
+		{
+			name:         "whitespace-only host rejected",
+			allowedHosts: []string{"example.org", ""},
+			form:         "path=/root&host=%20%20%20",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			request, err := http.NewRequest("POST", "/counts", strings.NewReader(tc.form))
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+			recorder := httptest.NewRecorder()
+			handler := NewHandler(tc.allowedHosts, "")
+			handler.ServeHTTP(recorder, request)
+
+			assertStatusCode(t, recorder, http.StatusUnauthorized)
+
+			expected := `{"error":"unauthorized host"}` + "\n"
+			if recorder.Body.String() != expected {
+				t.Errorf("handler returned unexpected body: got %q want %q",
+					recorder.Body.String(), expected)
+			}
+		})
+	}
+}
+
+func TestCountsAllowedHostNormalized(t *testing.T) {
+	origDB := db
+	defer func() { db = origDB }()
+
+	testDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("unexpected error initializing database: %+v", err)
+	}
+	defer testDB.Close()
+	db = testDB
+
+	visit := &database.Visit{
+		IP:        "127.0.0.1",
+		Host:      "example.org",
+		Path:      "/root",
+		UserAgent: "go test client",
+		CreatedAt: "2026-01-01 00:00:00",
+	}
+	if err := visit.Save(db); err != nil {
+		t.Fatalf("unexpected error saving visit: %v", err)
+	}
+
+	request, err := http.NewRequest("POST", "/counts", strings.NewReader("path=/root&host=example.org"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	request.Header.Add("Origin", "https://example.org")
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	recorder := httptest.NewRecorder()
-	handler := NewHandler([]string{"example.org"}, "")
+	handler := NewHandler([]string{" Example.ORG ", ""}, "")
 	handler.ServeHTTP(recorder, request)
 
-	assertStatusCode(t, recorder, http.StatusNoContent)
+	assertStatusCode(t, recorder, http.StatusOK)
 
-	verifyCorsHeaders(t, recorder, "https://example.org")
+	var body map[string]int
+	if err := json.NewDecoder(recorder.Body).Decode(&body); err != nil {
+		t.Fatalf("unexpected error decoding body: %v", err)
+	}
+	if body["views"] != 1 || body["visitors"] != 1 {
+		t.Errorf("expected 1 view and 1 visitor, got %+v", body)
+	}
+
+	// Verify request host is also trimmed/lowercased against allowlist.
+	request2, err := http.NewRequest("POST", "/counts", strings.NewReader("path=/root&host=%20EXAMPLE.ORG%20"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	recorder2 := httptest.NewRecorder()
+	NewHandler([]string{"example.org"}, "").ServeHTTP(recorder2, request2)
+	assertStatusCode(t, recorder2, http.StatusOK)
+}
+
+func TestAllOptionsPreflight(t *testing.T) {
+	t.Run("disabled when adminToken is empty", func(t *testing.T) {
+		request, err := http.NewRequest(http.MethodOptions, "/all", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Add("Origin", "https://example.org")
+
+		recorder := httptest.NewRecorder()
+		handler := NewHandler([]string{"example.org"}, "")
+		handler.ServeHTTP(recorder, request)
+
+		assertStatusCode(t, recorder, http.StatusNotFound)
+		verifyNoCorsHeaders(t, recorder)
+	})
+
+	t.Run("unauthorized when adminToken set without Bearer token", func(t *testing.T) {
+		request, err := http.NewRequest(http.MethodOptions, "/all", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Add("Origin", "https://example.org")
+
+		recorder := httptest.NewRecorder()
+		handler := NewHandlerWithAdminToken([]string{"example.org"}, "", "test-secret")
+		handler.ServeHTTP(recorder, request)
+
+		assertStatusCode(t, recorder, http.StatusUnauthorized)
+		verifyNoCorsHeaders(t, recorder)
+	})
+}
+
+func TestAllDisabledByDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method string
+		target string
+		body   string
+		auth   string
+	}{
+		{name: "get without auth", method: http.MethodGet, target: "/all?type=host"},
+		{name: "post without auth", method: http.MethodPost, target: "/all", body: "type=host"},
+		{name: "empty bearer token", method: http.MethodGet, target: "/all?type=host", auth: "Bearer "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request, err := http.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.body != "" {
+				request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			}
+			if tc.auth != "" {
+				request.Header.Set("Authorization", tc.auth)
+			}
+
+			recorder := httptest.NewRecorder()
+			handler := NewHandler([]string{"example.org"}, "")
+			handler.ServeHTTP(recorder, request)
+
+			assertStatusCode(t, recorder, http.StatusNotFound)
+			verifyNoCorsHeaders(t, recorder)
+		})
+	}
+}
+
+func TestAllUnauthorized(t *testing.T) {
+	cases := []struct {
+		name string
+		auth string
+	}{
+		{name: "missing header", auth: ""},
+		{name: "wrong scheme", auth: "Basic dGVzdC1zZWNyZXQ="},
+		{name: "bare bearer", auth: "Bearer"},
+		{name: "empty bearer", auth: "Bearer "},
+		{name: "wrong token", auth: "Bearer wrong-secret"},
+		{name: "prefix token", auth: "Bearer test-secre"},
+		{name: "extended token", auth: "Bearer test-secret-extra"},
+	}
+
+	handler := NewHandlerWithAdminToken([]string{"example.org"}, "", "test-secret")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			request, err := http.NewRequest(http.MethodGet, "/all?type=host", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.auth != "" {
+				request.Header.Set("Authorization", tc.auth)
+			}
+
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, request)
+
+			assertStatusCode(t, recorder, http.StatusUnauthorized)
+			verifyNoCorsHeaders(t, recorder)
+		})
+	}
 }
 
 func TestAllHost(t *testing.T) {
 	request, err := http.NewRequest("POST", "/all", strings.NewReader("type=host"))
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
 	if err != nil {
 		t.Fatal(err)
 	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("Authorization", "Bearer test-secret")
+	request.Header.Set("Origin", "https://example.org")
 
 	recorder := httptest.NewRecorder()
-	handler := NewHandler([]string{"example.org"}, "")
+	handler := NewHandlerWithAdminToken([]string{"example.org"}, "", "test-secret")
 	handler.ServeHTTP(recorder, request)
 
 	assertStatusCode(t, recorder, http.StatusOK)
+	verifyNoCorsHeaders(t, recorder)
 
 	var body map[string][]string
 	json.NewDecoder(recorder.Body).Decode(&body)
@@ -309,14 +496,14 @@ func TestAllHost(t *testing.T) {
 
 func TestAllPath(t *testing.T) {
 	request, err := http.NewRequest("POST", "/all", strings.NewReader("type=path"))
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
 	if err != nil {
 		t.Fatal(err)
 	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("Authorization", "Bearer test-secret")
 
 	recorder := httptest.NewRecorder()
-	handler := NewHandler([]string{"example.org"}, "")
+	handler := NewHandlerWithAdminToken([]string{"example.org"}, "", "test-secret")
 	handler.ServeHTTP(recorder, request)
 
 	assertStatusCode(t, recorder, http.StatusOK)
@@ -335,6 +522,124 @@ func TestAllPath(t *testing.T) {
 	if firstElement != expected {
 		t.Errorf("handler returned unexpected body: got '%v' want %v",
 			firstElement, expected)
+	}
+}
+
+func TestAllPagination(t *testing.T) {
+	origDB := db
+	defer func() { db = origDB }()
+
+	testDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("unexpected error initializing database: %+v", err)
+	}
+	defer testDB.Close()
+	db = testDB
+
+	handler := NewHandlerWithAdminToken([]string{"example.org"}, "", "test-secret")
+
+	doAll := func(target string) *httptest.ResponseRecorder {
+		req, err := http.NewRequest(http.MethodGet, target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer test-secret")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Empty DB returns []string{} (not null).
+	rec := doAll("/all?type=path")
+	assertStatusCode(t, rec, http.StatusOK)
+	if rec.Body.String() != `{"entries":[]}` {
+		t.Fatalf("expected empty JSON array, got %s", rec.Body.String())
+	}
+
+	// Insert 1005 distinct paths to verify default (100), max (1000), and offset slicing.
+	tx, err := db.Beginx()
+	if err != nil {
+		t.Fatalf("unexpected error starting transaction: %v", err)
+	}
+	for i := 0; i < 1005; i++ {
+		_, err := tx.Exec(
+			`INSERT INTO visits (ip, host, path, user_agent, created_at) VALUES (?, ?, ?, ?, ?)`,
+			"127.0.0.1", "example.org", fmt.Sprintf("/p%04d", i), "go test client", "2026-01-01 00:00:00",
+		)
+		if err != nil {
+			t.Fatalf("unexpected error inserting row %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("unexpected error committing transaction: %v", err)
+	}
+
+	// Default limit = 100, offset = 0.
+	rec = doAll("/all?type=path")
+	assertStatusCode(t, rec, http.StatusOK)
+	var body map[string][]string
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+	if len(body["entries"]) != 100 {
+		t.Fatalf("expected default 100 entries, got %d", len(body["entries"]))
+	}
+	if body["entries"][0] != "/p0000" || body["entries"][99] != "/p0099" {
+		t.Errorf("unexpected default page bounds: first=%q last=%q", body["entries"][0], body["entries"][99])
+	}
+
+	// Explicit limit & offset.
+	rec = doAll("/all?type=path&limit=2&offset=3")
+	assertStatusCode(t, rec, http.StatusOK)
+	body = nil
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+	if len(body["entries"]) != 2 || body["entries"][0] != "/p0003" || body["entries"][1] != "/p0004" {
+		t.Errorf("unexpected sliced entries: %+v", body["entries"])
+	}
+
+	// Limit above max (1000) is clamped to 1000.
+	rec = doAll("/all?type=path&limit=1500")
+	assertStatusCode(t, rec, http.StatusOK)
+	body = nil
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+	if len(body["entries"]) != 1000 {
+		t.Errorf("expected clamped 1000 entries, got %d", len(body["entries"]))
+	}
+
+	// Partial tail page (analytics.ListDistinctColumn caps at 1000 ordered rows).
+	rec = doAll("/all?type=path&limit=10&offset=995")
+	assertStatusCode(t, rec, http.StatusOK)
+	body = nil
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+	if len(body["entries"]) != 5 || body["entries"][0] != "/p0995" || body["entries"][4] != "/p0999" {
+		t.Errorf("unexpected tail entries: %+v", body["entries"])
+	}
+
+	// Out-of-range offset returns []string{} without panicking.
+	for _, target := range []string{"/all?type=path&limit=10&offset=1000", "/all?type=path&offset=999999"} {
+		rec = doAll(target)
+		assertStatusCode(t, rec, http.StatusOK)
+		if rec.Body.String() != `{"entries":[]}` {
+			t.Errorf("%s: expected empty JSON array, got %s", target, rec.Body.String())
+		}
+	}
+
+	// Invalid pagination parameters return 400.
+	for _, target := range []string{
+		"/all?type=path&limit=0",
+		"/all?type=path&limit=-1",
+		"/all?type=path&limit=abc",
+		"/all?type=path&offset=-1",
+		"/all?type=path&offset=abc",
+	} {
+		rec = doAll(target)
+		assertStatusCode(t, rec, http.StatusBadRequest)
 	}
 }
 
@@ -649,7 +954,7 @@ func TestNilDBReturnsServiceUnavailable(t *testing.T) {
 	db = nil
 	defer func() { db = origDB }()
 
-	handler := NewHandler([]string{"example.org"}, "")
+	handler := NewHandlerWithAdminToken([]string{"example.org"}, "", "test-secret")
 
 	t.Run("ping", func(t *testing.T) {
 		req, err := http.NewRequest(http.MethodGet, "/ping", nil)
@@ -711,6 +1016,7 @@ func TestNilDBReturnsServiceUnavailable(t *testing.T) {
 			t.Fatal(err)
 		}
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Authorization", "Bearer test-secret")
 
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -735,7 +1041,7 @@ func TestMethodNotAllowed(t *testing.T) {
 		db = origDB
 	}()
 
-	handler := NewHandler([]string{"example.org"}, "http://ping.mywebsite.com")
+	handler := NewHandlerWithAdminToken([]string{"example.org"}, "http://ping.mywebsite.com", "test-secret")
 
 	tests := []struct {
 		name       string
@@ -765,6 +1071,7 @@ func TestMethodNotAllowed(t *testing.T) {
 			}
 			req.Header.Set("Referer", "https://example.org/blocked")
 			req.Header.Set("User-Agent", "go test client")
+			req.Header.Set("Authorization", "Bearer test-secret")
 
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
@@ -799,7 +1106,7 @@ func TestBodyLimitsAndMultipartRejection(t *testing.T) {
 		db = origDB
 	}()
 
-	handler := NewHandler([]string{"example.org"}, "")
+	handler := NewHandlerWithAdminToken([]string{"example.org"}, "", "test-secret")
 
 	t.Run("oversized body with Content-Length returns 413 on /counts", func(t *testing.T) {
 		body := "host=example.org&path=/" + strings.Repeat("a", maxBodyBytes)
@@ -848,6 +1155,7 @@ func TestBodyLimitsAndMultipartRejection(t *testing.T) {
 			t.Fatal(err)
 		}
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Authorization", "Bearer test-secret")
 
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -872,6 +1180,7 @@ func TestBodyLimitsAndMultipartRejection(t *testing.T) {
 			t.Fatal(err)
 		}
 		req.Header.Set("Content-Type", "MULTIPART/FORM-DATA; boundary=abc")
+		req.Header.Set("Authorization", "Bearer test-secret")
 
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -891,4 +1200,13 @@ func TestBodyLimitsAndMultipartRejection(t *testing.T) {
 		handler.ServeHTTP(rec, req)
 		assertStatusCode(t, rec, http.StatusUnsupportedMediaType)
 	})
+}
+
+func verifyNoCorsHeaders(t *testing.T, recorder *httptest.ResponseRecorder) {
+	if actual := recorder.Header().Get(cors.CorsAccessControlAllowOriginHeaderName); actual != "" {
+		t.Errorf("expected no %s header, got: %v", cors.CorsAccessControlAllowOriginHeaderName, actual)
+	}
+	if actual := recorder.Header().Get(cors.CorsAccessControlAllowMethodsHeaderName); actual != "" {
+		t.Errorf("expected no %s header, got: %v", cors.CorsAccessControlAllowMethodsHeaderName, actual)
+	}
 }

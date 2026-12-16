@@ -1,6 +1,7 @@
 package ping
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"log"
@@ -10,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -249,60 +251,134 @@ func (s submitv2Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.nextHandler.ServeHTTP(w, req)
 }
 
-func counts(w http.ResponseWriter, r *http.Request) {
+const (
+	defaultAllLimit = 100
+	maxAllLimit     = 1000
+)
+
+type countsHandler struct {
+	allowedHosts map[string]bool
+}
+
+func (c countsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host := r.FormValue("host")
 	path := r.FormValue("path")
 
-	var err error
-	var views, visitors int
 	if host == "" || path == "" {
 		jsonError(w, http.StatusBadRequest, "missing param")
-	} else {
-		if db == nil {
-			jsonError(w, http.StatusServiceUnavailable, "database unavailable")
-			return
-		}
-
-		views, err = analytics.ViewsForHostPath(db, host, path)
-		if err != nil {
-			jsonError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-
-		visitors, err = analytics.VisitorsForHostPath(db, host, path)
-		if err != nil {
-			jsonError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-
-		writeJsonResponse(w, map[string]int{
-			"views":    views,
-			"visitors": visitors,
-		})
+		return
 	}
+
+	if !c.allowedHosts[strings.ToLower(strings.TrimSpace(host))] {
+		jsonError(w, http.StatusUnauthorized, "unauthorized host")
+		return
+	}
+
+	if db == nil {
+		jsonError(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+
+	views, err := analytics.ViewsForHostPath(db, host, path)
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	visitors, err := analytics.VisitorsForHostPath(db, host, path)
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJsonResponse(w, map[string]int{
+		"views":    views,
+		"visitors": visitors,
+	})
+}
+
+// parsePagination reads optional limit (default 100, max 1000) and offset (>= 0) parameters.
+func parsePagination(r *http.Request) (limit, offset int, err error) {
+	limit = defaultAllLimit
+	if rawLimit := r.FormValue("limit"); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed <= 0 {
+			return 0, 0, errors.New("invalid limit")
+		}
+		if parsed > maxAllLimit {
+			parsed = maxAllLimit
+		}
+		limit = parsed
+	}
+
+	if rawOffset := r.FormValue("offset"); rawOffset != "" {
+		parsed, err := strconv.Atoi(rawOffset)
+		if err != nil || parsed < 0 {
+			return 0, 0, errors.New("invalid offset")
+		}
+		offset = parsed
+	}
+
+	return limit, offset, nil
+}
+
+// paginateEntries slices entries safely, returning []string{} when empty or offset is out of range.
+func paginateEntries(entries []string, limit, offset int) []string {
+	if limit <= 0 || offset < 0 || offset >= len(entries) {
+		return []string{}
+	}
+	end := len(entries)
+	if limit < end-offset {
+		end = offset + limit
+	}
+	return entries[offset:end]
 }
 
 func all(w http.ResponseWriter, r *http.Request) {
 	thing := r.FormValue("type")
-
-	if thing == "path" || thing == "host" {
-		if db == nil {
-			jsonError(w, http.StatusServiceUnavailable, "database unavailable")
-			return
-		}
-
-		entries, err := analytics.ListDistinctColumn(db, thing)
-
-		if err != nil {
-			jsonError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-
-		writeJsonResponse(w, map[string][]string{"entries": entries})
-	} else {
+	if thing != "path" && thing != "host" {
 		jsonError(w, http.StatusBadRequest, "missing param")
 		return
 	}
+
+	limit, offset, err := parsePagination(r)
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if db == nil {
+		jsonError(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+
+	entries, err := analytics.ListDistinctColumn(db, thing)
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJsonResponse(w, map[string][]string{"entries": paginateEntries(entries, limit, offset)})
+}
+
+// newAdminAuthMiddleware disables the wrapped handler with 404 when adminToken is empty,
+// and otherwise requires a constant-time-verified Bearer token.
+func newAdminAuthMiddleware(adminToken string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if adminToken == "" {
+			jsonError(w, http.StatusNotFound, "not found")
+			return
+		}
+
+		provided, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || subtle.ConstantTimeCompare([]byte(provided), []byte(adminToken)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			jsonError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 type statsHandler struct {
@@ -382,15 +458,34 @@ func allowMethodsMiddleware(next http.Handler, methods ...string) http.Handler {
 }
 
 // NewHandler creates an HTTP handler trusting loopback proxies (127.0.0.1/32 and
-// ::1/128) for X-Forwarded-For extraction.
+// ::1/128) for X-Forwarded-For extraction, with /all disabled.
 func NewHandler(allowedHosts []string, pingBaseURL string) *http.ServeMux {
-	return NewHandlerWithTrustedProxies(allowedHosts, pingBaseURL, defaultTrustedProxies)
+	return NewHandlerWithAdminTokenAndTrustedProxies(allowedHosts, pingBaseURL, "", defaultTrustedProxies)
 }
 
 // NewHandlerWithTrustedProxies creates an HTTP handler that honors
-// X-Forwarded-For headers only from peers within trustedProxies.
+// X-Forwarded-For headers only from peers within trustedProxies, with /all disabled.
 func NewHandlerWithTrustedProxies(allowedHosts []string, pingBaseURL string, trustedProxies []netip.Prefix) *http.ServeMux {
+	return NewHandlerWithAdminTokenAndTrustedProxies(allowedHosts, pingBaseURL, "", trustedProxies)
+}
+
+// NewHandlerWithAdminToken returns an HTTP handler whose /all endpoint is enabled
+// only when adminToken is non-empty, trusting default loopback proxies.
+func NewHandlerWithAdminToken(allowedHosts []string, pingBaseURL, adminToken string) *http.ServeMux {
+	return NewHandlerWithAdminTokenAndTrustedProxies(allowedHosts, pingBaseURL, adminToken, defaultTrustedProxies)
+}
+
+// NewHandlerWithAdminTokenAndTrustedProxies creates an HTTP handler with an optional
+// admin Bearer token for /all and explicit trusted proxy prefixes for X-Forwarded-For.
+func NewHandlerWithAdminTokenAndTrustedProxies(allowedHosts []string, pingBaseURL, adminToken string, trustedProxies []netip.Prefix) *http.ServeMux {
 	trusted := slices.Clone(trustedProxies)
+	allowedHostsMap := make(map[string]bool, len(allowedHosts))
+	for _, host := range allowedHosts {
+		normalized := strings.ToLower(strings.TrimSpace(host))
+		if normalized != "" {
+			allowedHostsMap[normalized] = true
+		}
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/_health", allowMethodsMiddleware(http.HandlerFunc(health), http.MethodGet, http.MethodHead))
 	pingMiddleware := secgpc.NewMiddleware(
@@ -415,9 +510,9 @@ func NewHandlerWithTrustedProxies(allowedHosts []string, pingBaseURL string, tru
 	mux.Handle("/submit.js", submitHandler)
 	mux.Handle("/counts", cors.NewMiddleware(allowedHosts,
 		allowMethodsMiddleware(
-			limitBodyMiddleware(maxBodyBytes, http.HandlerFunc(counts)),
+			limitBodyMiddleware(maxBodyBytes, countsHandler{allowedHosts: allowedHostsMap}),
 			http.MethodGet, http.MethodPost)))
-	mux.Handle("/all", cors.NewMiddleware(allowedHosts,
+	mux.Handle("/all", newAdminAuthMiddleware(adminToken,
 		allowMethodsMiddleware(
 			limitBodyMiddleware(maxBodyBytes, http.HandlerFunc(all)),
 			http.MethodGet, http.MethodPost)))
