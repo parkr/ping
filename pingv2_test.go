@@ -222,7 +222,7 @@ func TestSubmitV2_InvalidHost(t *testing.T) {
 			status, http.StatusInternalServerError)
 	}
 
-	expected := "(function(){console.error(\"Couldn't parse referrer: parse \"//%!C(MISSING)%!C(MISSING).%!C(MISSING)%!C(MISSING)!...boom!!/root\": invalid URL escape \"%!C(MISSING)\"\")})();"
+	expected := "(function(){console.error(\"Couldn't parse referrer: parse \"//%5C%5C.%5C%5C!...boom!!/root\": invalid URL escape \"%5C\"\")})();"
 	if recorder.Body.String() != expected {
 		t.Errorf("submitv2 body is not expected string %q, got: %v",
 			expected, recorder.Body.String())
