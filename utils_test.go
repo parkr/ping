@@ -183,3 +183,23 @@ func TestSanitizeUserInput_DifferentialAllRunesAndInvalidUTF8(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizeUserInput_ZeroAllocsForCleanInputs(t *testing.T) {
+	inputs := []string{
+		"",
+		"/2026/12/hello-world?utm_source=feed&q=go%20lang#section-1",
+		"/café/日本語",
+		strings.Repeat("/café/日本語/article-ümlaut", 8),
+		"/valid/\ufffd/replacement-char",
+	}
+	for _, input := range inputs {
+		allocs := testing.AllocsPerRun(100, func() {
+			if got := sanitizeUserInput(input); got != input {
+				t.Fatalf("sanitizeUserInput(%q) = %q, want %q", input, got, input)
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("sanitizeUserInput(%q) allocated %v times, want 0", input, allocs)
+		}
+	}
+}

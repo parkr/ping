@@ -45,44 +45,47 @@ func sanitizeUserInput(input string) string {
 
 func sanitizeUserInputSlow(input string, first int) string {
 	var b strings.Builder
-	b.Grow(len(input))
 	start := 0
+	dirty := false
 	for i := first; i < len(input); {
 		c := input[i]
 		if uint8(c-0x20) < 0x5f {
 			i++
 			continue
 		}
-		if c < 0x80 {
-			if i > start {
-				b.WriteString(input[start:i])
+		step := 1
+		replace := false
+		if c >= 0x80 {
+			r, size := utf8.DecodeRuneInString(input[i:])
+			if r == utf8.RuneError && size == 1 {
+				replace = true
+			} else if !unicode.IsControl(r) && r != '\u2028' && r != '\u2029' {
+				i += size
+				continue
+			} else {
+				step = size
 			}
-			i++
-			start = i
-			continue
 		}
-		r, size := utf8.DecodeRuneInString(input[i:])
-		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
-			if i > start {
-				b.WriteString(input[start:i])
-			}
-			i += size
-			start = i
-		} else if r == utf8.RuneError && size == 1 {
-			if i > start {
-				b.WriteString(input[start:i])
-			}
+		if !dirty {
+			b.Grow(len(input))
+			dirty = true
+		}
+		if i > start {
+			b.WriteString(input[start:i])
+		}
+		if replace {
 			b.WriteRune(utf8.RuneError)
-			i++
-			start = i
-		} else {
-			i += size
 		}
+		i += step
+		start = i
 	}
-	if start < len(input) {
-		b.WriteString(input[start:])
+	out := input
+	if dirty {
+		if start < len(input) {
+			b.WriteString(input[start:])
+		}
+		out = b.String()
 	}
-	out := b.String()
 	out = strings.ReplaceAll(out, "\n", "")
 	return strings.ReplaceAll(out, "\r", "")
 }

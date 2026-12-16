@@ -86,6 +86,16 @@ func BenchmarkSanitizeUserInput_CleanASCII(b *testing.B) {
 	benchStringSink = out
 }
 
+func BenchmarkSanitizeUserInput_CleanUnicode(b *testing.B) {
+	const path = "/café/日本語/2026/12/hello-world-ümlaut"
+	b.ReportAllocs()
+	var out string
+	for i := 0; i < b.N; i++ {
+		out = sanitizeUserInput(path)
+	}
+	benchStringSink = out
+}
+
 func BenchmarkSanitizeUserInput_WithControls(b *testing.B) {
 	const raw = "/2026/12/post\r\nforged-log-entry\x1b[31mred\x1b[0m\u2028trailing"
 	b.ReportAllocs()
