@@ -1,7 +1,6 @@
 package cors
 
 import (
-	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,24 +12,59 @@ const (
 )
 
 func NewMiddleware(allowedHosts []string, nextHandler http.Handler) corsHandler {
-	allowedHostsMap := make(map[string]bool, len(allowedHosts))
+	allowedOrigins := make(map[string]string, len(allowedHosts)*2)
+	maxOriginLen := 0
+	hasNonASCII := false
+
 	for _, allowedHost := range allowedHosts {
 		host := strings.ToLower(strings.TrimSpace(allowedHost))
 		if host == "" {
 			continue
 		}
-		allowedHostsMap[host] = true
+		for _, scheme := range [2]string{"http", "https"} {
+			candidate := scheme + "://" + host
+			u, err := url.Parse(candidate)
+			if err != nil ||
+				u.Scheme != scheme ||
+				u.User != nil ||
+				u.Host == "" ||
+				u.Path != "" ||
+				u.RawQuery != "" ||
+				u.Fragment != "" ||
+				u.ForceQuery ||
+				u.Opaque != "" ||
+				strings.Contains(candidate, "#") ||
+				strings.ToLower(u.Host) != host {
+				continue
+			}
+			allowedOrigins[candidate] = candidate
+			if len(candidate) > maxOriginLen {
+				maxOriginLen = len(candidate)
+			}
+			if !hasNonASCII {
+				for i := 0; i < len(candidate); i++ {
+					if candidate[i] >= 0x80 {
+						hasNonASCII = true
+						break
+					}
+				}
+			}
+		}
 	}
 
 	return corsHandler{
-		allowedHosts: allowedHostsMap,
-		next:         nextHandler,
+		allowedOrigins: allowedOrigins,
+		maxOriginLen:   maxOriginLen,
+		hasNonASCII:    hasNonASCII,
+		next:           nextHandler,
 	}
 }
 
 type corsHandler struct {
-	allowedHosts map[string]bool
-	next         http.Handler
+	allowedOrigins map[string]string
+	maxOriginLen   int
+	hasNonASCII    bool
+	next           http.Handler
 }
 
 // ServeHTTP adds CORS headers.
@@ -54,51 +88,66 @@ func (c corsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c corsHandler) addCORSHeaders(w http.ResponseWriter, r *http.Request) (bool, bool) {
-	log.Printf("cors: adding headers for %q", r.URL.Path)
-	w.Header().Add("Vary", "Origin")
+	h := w.Header()
+	h["Vary"] = append(h["Vary"], "Origin")
 
-	if len(r.Header.Values("Origin")) > 1 {
+	origins := r.Header["Origin"]
+	if len(origins) > 1 {
 		return true, false
 	}
-
-	origin := r.Header.Get("Origin")
-	if origin == "" {
+	if len(origins) == 0 || origins[0] == "" {
 		return false, false
 	}
 
-	if sanitizedOrigin, ok := c.allowCORSOrigin(origin); ok {
-		log.Printf("cors: sanitized origin %q", sanitizedOrigin)
-		w.Header().Set(CorsAccessControlAllowOriginHeaderName, sanitizedOrigin)
-		w.Header().Set(CorsAccessControlAllowMethodsHeaderName, "GET, POST")
+	if sanitizedOrigin, ok := c.allowCORSOrigin(origins[0]); ok {
+		h[CorsAccessControlAllowOriginHeaderName] = []string{sanitizedOrigin}
+		h[CorsAccessControlAllowMethodsHeaderName] = []string{"GET, POST"}
 		return true, true
 	}
 	return true, false
 }
 
 func (c corsHandler) allowCORSOrigin(origin string) (string, bool) {
-	if origin == "" {
+	if origin == "" || (!c.hasNonASCII && len(origin) > c.maxOriginLen) {
 		return "", false
 	}
 
-	u, err := url.Parse(origin)
-	if err != nil {
-		log.Printf("cors: unable to parse origin %q: %v", origin, err)
+	if canonical, ok := c.allowedOrigins[origin]; ok {
+		return canonical, true
+	}
+
+	if c.hasNonASCII {
+		canonical, ok := c.allowedOrigins[strings.ToLower(origin)]
+		return canonical, ok
+	}
+
+	hasUpper := false
+	for i := 0; i < len(origin); i++ {
+		b := origin[i]
+		if b >= 0x80 {
+			return "", false
+		}
+		if b >= 'A' && b <= 'Z' {
+			hasUpper = true
+		}
+	}
+	if !hasUpper {
 		return "", false
 	}
 
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return "", false
-	}
-	if u.User != nil || u.Host == "" {
-		return "", false
-	}
-	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || u.Opaque != "" || strings.Contains(origin, "#") {
-		return "", false
+	var buf [256]byte
+	if len(origin) <= len(buf) {
+		for i := 0; i < len(origin); i++ {
+			b := origin[i]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			buf[i] = b
+		}
+		canonical, ok := c.allowedOrigins[string(buf[:len(origin)])]
+		return canonical, ok
 	}
 
-	host := strings.ToLower(u.Host)
-	if !c.allowedHosts[host] {
-		return "", false
-	}
-	return u.Scheme + "://" + host, true
+	canonical, ok := c.allowedOrigins[strings.ToLower(origin)]
+	return canonical, ok
 }
