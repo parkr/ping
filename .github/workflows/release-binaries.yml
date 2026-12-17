@@ -1,0 +1,101 @@
+name: Release binaries
+
+# Prebuilt linux binaries on every release, so a host can download ping instead
+# of compiling it, checking it against SHA256SUMS.
+#
+# ping needs cgo (mattn/go-sqlite3), so each architecture builds on its own
+# runner rather than cross-compiling, and links statically: no shared libraries
+# and no particular loader to find on the host (NixOS has none at the usual path).
+#
+# A manual run builds the same files as a workflow artifact, without touching a
+# release: a way to try this workflow on a branch.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Run Go Tests
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: "1.27.x"
+        check-latest: true
+    - run: go test -race ./...
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: test
+    strategy:
+      matrix:
+        include:
+        - arch: amd64
+          runner: ubuntu-latest
+        - arch: arm64
+          runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: "1.27.x"
+        check-latest: true
+    - name: Build
+      env:
+        CGO_ENABLED: "1"
+        ARCH: ${{ matrix.arch }}
+      run: |
+        set -euo pipefail
+        mkdir dist
+        for cmd in ping ping-healthcheck ping-initialize-db; do
+          go build -trimpath -tags 'netgo osusergo sqlite_omit_load_extension' \
+            -ldflags '-s -w -linkmode external -extldflags "-static"' \
+            -o "dist/${cmd}-linux-${ARCH}" "./cmd/${cmd}"
+          # Fail the release rather than ship a binary that needs a loader.
+          if readelf -l "dist/${cmd}-linux-${ARCH}" | grep -q INTERP; then
+            echo "::error::${cmd} is not statically linked"; exit 1
+          fi
+        done
+        tmpdb=$(mktemp -u); PING_DB="$tmpdb" ./dist/ping-initialize-db-linux-${ARCH}; rm -f "$tmpdb"*
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ping-linux-${{ matrix.arch }}
+        path: dist/
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        path: dist
+        merge-multiple: true
+    - name: Checksums
+      working-directory: dist
+      run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+    - name: Upload to the release
+      if: github.event_name == 'release'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: ${{ github.event.release.tag_name }}
+      run: gh release upload "$TAG" dist/* --clobber
+    - name: Keep as an artifact
+      if: github.event_name == 'workflow_dispatch'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ping-binaries
+        path: dist/

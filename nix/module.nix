@@ -35,8 +35,6 @@ let
   # Binding below 1024 needs CAP_NET_BIND_SERVICE, which the service otherwise
   # drops along with every other capability.
   privilegedPort = cfg.port < 1024;
-
-  noSpaces = "[^[:space:]]+";
 in
 {
   options.services.ping = {
@@ -56,7 +54,9 @@ in
     };
 
     hosts = mkOption {
-      type = types.listOf (types.strMatching "[^,[:space:]]+");
+      type = types.listOf (
+        types.strMatching "(\\[[0-9A-Fa-f:.]+(%[A-Za-z0-9._-]+)?]|[A-Za-z0-9._-]+)(:[0-9]{1,5})?"
+      );
       example = [
         "example.com"
         "my-site.com"
@@ -90,7 +90,7 @@ in
     };
 
     listenAddress = mkOption {
-      type = types.strMatching noSpaces;
+      type = types.strMatching "(\\[[0-9A-Fa-f:.]+(%[A-Za-z0-9._-]+)?]|[A-Za-z0-9._:%-]+)";
       default = "127.0.0.1";
       example = "[::1]";
       description = ''
@@ -113,7 +113,7 @@ in
     };
 
     baseUrl = mkOption {
-      type = types.strMatching "https?://${noSpaces}";
+      type = types.strMatching "https?://(\\[[0-9A-Fa-f:.]+]|[A-Za-z0-9.%_-]+)(:[0-9]{1,5})?(/[A-Za-z0-9._~/%$-]*)?";
       default = "http://localhost:${toString cfg.port}";
       defaultText = lib.literalExpression ''"http://localhost:''${toString config.services.ping.port}"'';
       example = "https://ping.example.com";
@@ -212,21 +212,36 @@ in
 
         # Parses untrusted internet input, so it gets only the sqlite file.
         NoNewPrivileges = true;
+        PrivateUsers = !privilegedPort;
         CapabilityBoundingSet = if privilegedPort then [ "CAP_NET_BIND_SERVICE" ] else "";
         ProtectSystem = "strict";
         ProtectHome = true;
         PrivateTmp = true;
         PrivateDevices = true;
+        DevicePolicy = "closed";
         ProtectKernelTunables = true;
         ProtectKernelModules = true;
+        ProtectKernelLogs = true;
         ProtectControlGroups = true;
+        ProtectClock = true;
+        ProtectHostname = true;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
         RestrictAddressFamilies = [
           "AF_INET"
           "AF_INET6"
-          "AF_UNIX"
         ];
         RestrictNamespaces = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
         LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        SystemCallArchitectures = "native";
+        SystemCallFilter = [
+          "@system-service"
+          "~@privileged"
+          "~@resources"
+        ];
       }
       // lib.optionalAttrs privilegedPort { AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ]; };
     };

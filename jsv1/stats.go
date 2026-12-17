@@ -1,12 +1,15 @@
 package jsv1
 
 import (
-	"fmt"
+	"bytes"
+	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 )
 
-const statsJS = `
+const statsJSPrefix = `
 /**
  * Fetch ping stats and write in a site-customizable way.
  *
@@ -21,8 +24,16 @@ function fetchPingStats(document, callback) {
 	httpRequest.onreadystatechange = () => {
 		if (httpRequest.readyState === XMLHttpRequest.DONE) {
 			if (httpRequest.status > 100 && httpRequest.status < 300) {
-				const data = JSON.parse(httpRequest.responseText)
-				callback(document, data)
+				let data;
+				try {
+					data = JSON.parse(httpRequest.responseText);
+				} catch (e) {
+					console.error(e);
+					return;
+				}
+				if (typeof callback === 'function') {
+					callback(document, data);
+				}
 			} else {
 				console.error('There was a problem with the request.')
 				console.error(httpRequest.status, httpRequest.responseText, httpRequest)
@@ -32,23 +43,86 @@ function fetchPingStats(document, callback) {
 	const countsURLSearchParams = new URLSearchParams()
 	countsURLSearchParams.append('host', document.location.hostname)
 	countsURLSearchParams.append('path', document.location.pathname)
-	const countsURL = new URL('%s/counts')
+	const countsURL = new URL(`
+
+const statsJSSuffix = `)
 	countsURL.search = "?" + countsURLSearchParams.toString()
 	httpRequest.open('GET', countsURL.toString(), true);
 	httpRequest.send();
 }
 
 (function(){
-	document.addEventListener('readystatechange', (event) => {
-		if (document.readyState === 'complete') {
-			fetchPingStats(document, writePingStatsToHTML)
+	const onReady = () => {
+		if (typeof writePingStatsToHTML === 'function') {
+			fetchPingStats(document, writePingStatsToHTML);
 		}
-	});
+	};
+	if (document.readyState === 'complete') {
+		onReady();
+	} else {
+		document.addEventListener('readystatechange', (event) => {
+			if (document.readyState === 'complete') {
+				onReady();
+			}
+		});
+	}
 })()
 `
 
+var (
+	statsJSPrefixBytes      = []byte(statsJSPrefix)
+	statsJSSuffixBytes      = []byte(statsJSSuffix)
+	countsURLFallbackBytes  = []byte(`"/counts"`)
+	singleQuoteBytes        = []byte("'")
+	escapedSingleQuoteBytes = []byte(`\u0027`)
+)
+
+func marshalCountsURL(pingBaseURL string) []byte {
+	countsURL, err := json.Marshal(strings.TrimRight(pingBaseURL, "/") + "/counts")
+	if err != nil {
+		return countsURLFallbackBytes
+	}
+	if bytes.IndexByte(countsURL, '\'') >= 0 {
+		return bytes.ReplaceAll(countsURL, singleQuoteBytes, escapedSingleQuoteBytes)
+	}
+	return countsURL
+}
+
+// StatsScript holds a pre-rendered /stats.js response for a fixed ping base URL.
+type StatsScript struct {
+	body          []byte
+	contentLength string
+}
+
+// NewStatsScript pre-renders the /stats.js response body and Content-Length for pingBaseURL.
+func NewStatsScript(pingBaseURL string) *StatsScript {
+	escapedCountsURL := marshalCountsURL(pingBaseURL)
+	body := slices.Concat(statsJSPrefixBytes, escapedCountsURL, statsJSSuffixBytes)
+	return &StatsScript{
+		body:          body,
+		contentLength: strconv.Itoa(len(body)),
+	}
+}
+
+// Write writes the pre-rendered /stats.js response headers and body to w.
+func (s *StatsScript) Write(w http.ResponseWriter) {
+	h := w.Header()
+	h["Content-Type"] = []string{jsContentType}
+	h["Content-Length"] = []string{s.contentLength}
+	// Note: All w.Header() modifications must be made BEFORE this call.
+	w.WriteHeader(http.StatusOK)
+	w.Write(s.body)
+}
+
 func WriteStats(w http.ResponseWriter, pingBaseURL string) {
-	w.Write([]byte(fmt.Sprintf(statsJS, pingBaseURL)))
-	w.Header().Set("Content-Type", "application/javascript")
-	w.Header().Set("Content-Length", strconv.Itoa(len(statsJS)))
+	escapedCountsURL := marshalCountsURL(pingBaseURL)
+	contentLength := len(statsJSPrefixBytes) + len(escapedCountsURL) + len(statsJSSuffixBytes)
+	h := w.Header()
+	h["Content-Type"] = []string{jsContentType}
+	h["Content-Length"] = []string{strconv.Itoa(contentLength)}
+	// Note: All w.Header() modifications must be made BEFORE this call.
+	w.WriteHeader(http.StatusOK)
+	w.Write(statsJSPrefixBytes)
+	w.Write(escapedCountsURL)
+	w.Write(statsJSSuffixBytes)
 }

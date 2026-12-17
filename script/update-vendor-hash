@@ -18,6 +18,12 @@ if [ -z "$hash" ]; then
   exit 1
 fi
 
+if ! printf '%s\n' "$hash" | LC_ALL=C grep -Eq '^sha256-[A-Za-z0-9+/=]+$'; then
+  printf 'error: unexpected vendorHash format: %s\n' "$hash" >&2
+  git checkout -- "$file"
+  exit 1
+fi
+
 sed -i.bak -E "s|vendorHash = .*;|vendorHash = \"$hash\";|" "$file"
 rm -f "$file.bak"
 echo "vendorHash = $hash"

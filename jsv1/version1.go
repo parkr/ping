@@ -1,27 +1,47 @@
 package jsv1
 
 import (
-	"fmt"
+	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
 )
 
-const returnedJavaScript = "(function(){})();"
-const lengthOfJavaScript = "17"
+const (
+	returnedJavaScript = "(function(){})();"
+	lengthOfJavaScript = "17"
+	jsContentType      = "application/javascript; charset=utf-8"
+	errorPrefix        = "(function(){console.error("
+	errorSuffix        = ")})();"
+)
+
+var (
+	returnedJavaScriptBytes = []byte(returnedJavaScript)
+	errorPrefixBytes        = []byte(errorPrefix)
+	errorSuffixBytes        = []byte(errorSuffix)
+	errorFallbackEncoded    = []byte(`"internal error"`)
+)
 
 func Write(w http.ResponseWriter, code int) {
-	w.Header().Set("Content-Type", "application/javascript")
-	w.Header().Set("Content-Length", lengthOfJavaScript)
+	h := w.Header()
+	h["Content-Type"] = []string{jsContentType}
+	h["Content-Length"] = []string{lengthOfJavaScript}
 	// Note: All w.Header() modifications must be made BEFORE this call.
 	w.WriteHeader(code)
-	fmt.Fprintf(w, returnedJavaScript)
+	w.Write(returnedJavaScriptBytes)
 }
 
 func Error(w http.ResponseWriter, code int, err string) {
-	content := fmt.Sprintf(`(function(){console.error("%s")})();`, err)
-	w.Header().Set("Content-Type", "application/javascript")
-	w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+	encoded, marshalErr := json.Marshal(err)
+	if marshalErr != nil {
+		encoded = errorFallbackEncoded
+	}
+	content := slices.Concat(errorPrefixBytes, encoded, errorSuffixBytes)
+
+	h := w.Header()
+	h["Content-Type"] = []string{jsContentType}
+	h["Content-Length"] = []string{strconv.Itoa(len(content))}
 	// Note: All w.Header() modifications must be made BEFORE this call.
 	w.WriteHeader(code)
-	fmt.Fprintf(w, content)
+	w.Write(content)
 }

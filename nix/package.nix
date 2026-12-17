@@ -21,7 +21,7 @@ buildGoModule {
   };
 
   # Update with script/update-vendor-hash after changing go.mod / go.sum.
-  vendorHash = "sha256-QXxZfwz+1UXqnpMIz9R0RcpN9dmKEdB6f3X+wmTdHFY=";
+  vendorHash = "sha256-TnoDRGLZgIW+Oi4zljZezu4IWHIEsu7hJQLOAqlk77Q=";
 
   # cgo is required by go-sqlite3.
   env.CGO_ENABLED = "1";
@@ -32,8 +32,21 @@ buildGoModule {
     "cmd/ping-initialize-db"
   ];
 
-  # Tests need a running MySQL (see script/test-env); CI runs them separately.
-  doCheck = false;
+  tags = [
+    "netgo"
+    "osusergo"
+    "sqlite_omit_load_extension"
+  ];
+
+  doCheck = true;
+
+  # subPackages limits default checkPhase to cmd/*, which have no test files.
+  checkPhase = ''
+    runHook preCheck
+    export GOFLAGS=''${GOFLAGS//-trimpath/}
+    buildGoDir test ./...
+    runHook postCheck
+  '';
 
   meta = {
     description = "Small analytics ping server";

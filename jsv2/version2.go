@@ -1,12 +1,17 @@
 package jsv2
 
 import (
-	"fmt"
+	"bytes"
+	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 )
 
-const returnedJavaScript = `
+const jsContentType = "application/javascript"
+
+const returnedJavaScriptPrefix = `
 function logVisit(document) {
 	var httpRequest = new XMLHttpRequest();
 	httpRequest.onreadystatechange = () => {
@@ -22,24 +27,89 @@ function logVisit(document) {
 	const visitSearchParams = new URLSearchParams()
 	visitSearchParams.append('host', document.location.hostname)
 	visitSearchParams.append('path', document.location.pathname)
-	const visitURL = new URL('https://ping.parkermoo.re/submit.js')
+	const visitURL = `
+
+const returnedJavaScriptSuffix = `
 	visitURL.search = "?" + visitSearchParams.toString()
 	httpRequest.open('POST', visitURL.toString(), true);
 	httpRequest.send();
 }
 (function(){
-	document.addEventListener('readystatechange', (event) => {
-		if (document.readyState === 'complete') {
-			logVisit(document)
-		}
-	});
+	if (document.readyState === 'complete') {
+		logVisit(document)
+	} else {
+		document.addEventListener('readystatechange', (event) => {
+			if (document.readyState === 'complete') {
+				logVisit(document)
+			}
+		});
+	}
 })()
 `
 
-func Write(w http.ResponseWriter, code int) {
-	w.Header().Set("Content-Type", "application/javascript")
-	w.Header().Set("Content-Length", strconv.Itoa(len(returnedJavaScript)))
+var (
+	returnedJavaScriptPrefixBytes = []byte(returnedJavaScriptPrefix)
+	returnedJavaScriptSuffixBytes = []byte(returnedJavaScriptSuffix)
+	submitURLPrefixBytes          = []byte("new URL(")
+	submitURLSuffixBytes          = []byte(")")
+	defaultSubmitURLExprBytes     = []byte("new URL('/submit.js', window.location.origin)")
+	singleQuoteBytes              = []byte("'")
+	escapedSingleQuoteBytes       = []byte(`\u0027`)
+)
+
+func submitURLExpr(pingBaseURL string) []byte {
+	trimmedBaseURL := strings.TrimSpace(pingBaseURL)
+	if trimmedBaseURL != "" {
+		base := strings.TrimRight(trimmedBaseURL, "/")
+		if base != "" {
+			encodedURL, err := json.Marshal(base + "/submit.js")
+			if err == nil {
+				escapedURL := encodedURL
+				if bytes.IndexByte(encodedURL, '\'') >= 0 {
+					escapedURL = bytes.ReplaceAll(encodedURL, singleQuoteBytes, escapedSingleQuoteBytes)
+				}
+				return slices.Concat(submitURLPrefixBytes, escapedURL, submitURLSuffixBytes)
+			}
+		}
+	}
+	return defaultSubmitURLExprBytes
+}
+
+// Script holds a pre-rendered v2 tracking script response for a fixed ping base URL.
+type Script struct {
+	body          []byte
+	contentLength string
+}
+
+// NewScript pre-renders the v2 tracking script body and Content-Length for pingBaseURL.
+func NewScript(pingBaseURL string) *Script {
+	visitURL := submitURLExpr(pingBaseURL)
+	body := slices.Concat(returnedJavaScriptPrefixBytes, visitURL, returnedJavaScriptSuffixBytes)
+	return &Script{
+		body:          body,
+		contentLength: strconv.Itoa(len(body)),
+	}
+}
+
+// Write writes the pre-rendered v2 tracking script response headers and body to w.
+func (s *Script) Write(w http.ResponseWriter, code int) {
+	h := w.Header()
+	h["Content-Type"] = []string{jsContentType}
+	h["Content-Length"] = []string{s.contentLength}
 	// Note: All w.Header() modifications must be made BEFORE this call.
 	w.WriteHeader(code)
-	fmt.Fprintf(w, returnedJavaScript)
+	w.Write(s.body)
+}
+
+func Write(w http.ResponseWriter, code int, pingBaseURL string) {
+	visitURL := submitURLExpr(pingBaseURL)
+	contentLength := len(returnedJavaScriptPrefixBytes) + len(visitURL) + len(returnedJavaScriptSuffixBytes)
+	h := w.Header()
+	h["Content-Type"] = []string{jsContentType}
+	h["Content-Length"] = []string{strconv.Itoa(contentLength)}
+	// Note: All w.Header() modifications must be made BEFORE this call.
+	w.WriteHeader(code)
+	w.Write(returnedJavaScriptPrefixBytes)
+	w.Write(visitURL)
+	w.Write(returnedJavaScriptSuffixBytes)
 }
