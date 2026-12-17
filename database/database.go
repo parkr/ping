@@ -4,6 +4,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -112,6 +115,116 @@ func Initialize(connection string) (*sqlx.DB, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	return db, nil
+}
+
+const (
+	minReadOnlyMaxConns = 2
+	maxReadOnlyMaxConns = 8
+)
+
+var plainPathURIEscaper = strings.NewReplacer(
+	"%", "%25",
+	"?", "%3f",
+	"#", "%23",
+)
+
+func readOnlyDSN(connection string) (string, error) {
+	trimmed := strings.TrimSpace(connection)
+	if trimmed == "" {
+		return "", errors.New("database connection path must not be empty")
+	}
+	if trimmed == ":memory:" {
+		return "", errors.New("read-only connection does not support in-memory databases")
+	}
+
+	if strings.HasPrefix(connection, "file:") {
+		// Strip any URI fragment before parsing so SQLite C (which stops at '#')
+		// and go-sqlite3 (which splits at '?') observe identical query options.
+		withoutFrag, _, _ := strings.Cut(connection, "#")
+		base, rawQuery, hasQuery := strings.Cut(withoutFrag, "?")
+
+		uriPath := strings.TrimPrefix(base, "file:")
+		if strings.HasPrefix(uriPath, "//") {
+			rest := uriPath[2:]
+			if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+				uriPath = rest[idx:]
+			} else {
+				uriPath = ""
+			}
+		}
+		if decoded, err := url.PathUnescape(uriPath); err == nil {
+			uriPath = decoded
+		}
+		if uriPath == "" || uriPath == ":memory:" {
+			return "", errors.New("read-only connection requires a file-backed database")
+		}
+
+		params := url.Values{}
+		if hasQuery && rawQuery != "" {
+			parsed, err := url.ParseQuery(rawQuery)
+			if err != nil {
+				return "", fmt.Errorf("invalid sqlite URI query: %w", err)
+			}
+			for _, mode := range parsed["mode"] {
+				if strings.EqualFold(mode, "memory") {
+					return "", errors.New("read-only connection does not support in-memory databases")
+				}
+			}
+			params = parsed
+		}
+
+		// Delete _timeout because go-sqlite3 lets _timeout override _busy_timeout.
+		params.Del("_timeout")
+		params.Set("mode", "ro")
+		params.Set("_query_only", "1")
+		params.Set("_busy_timeout", "5000")
+		return base + "?" + params.Encode(), nil
+	}
+
+	escaped := plainPathURIEscaper.Replace(filepath.ToSlash(connection))
+	return "file:" + escaped + "?mode=ro&_query_only=1&_busy_timeout=5000", nil
+}
+
+// InitializeReadOnly opens a pooled read-only SQLite connection for concurrent
+// WAL reads. It enforces mode=ro, PRAGMA query_only=1, and busy_timeout=5000.
+func InitializeReadOnly(connection string) (*sqlx.DB, error) {
+	dsn, err := readOnlyDSN(connection)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sqlx.Connect("sqlite3", dsn)
+	if err != nil {
+		if db != nil {
+			_ = db.Close()
+		}
+		return nil, err
+	}
+
+	maxConns := runtime.GOMAXPROCS(0)
+	if maxConns < minReadOnlyMaxConns {
+		maxConns = minReadOnlyMaxConns
+	} else if maxConns > maxReadOnlyMaxConns {
+		maxConns = maxReadOnlyMaxConns
+	}
+	db.SetMaxOpenConns(maxConns)
+	db.SetMaxIdleConns(maxConns)
+
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
+	var queryOnly int
+	if err := db.QueryRow("PRAGMA query_only;").Scan(&queryOnly); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if queryOnly != 1 {
+		_ = db.Close()
+		return nil, fmt.Errorf("expected read-only connection with PRAGMA query_only=1, got %d", queryOnly)
+	}
+
 	return db, nil
 }
 
