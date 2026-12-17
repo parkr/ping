@@ -21,7 +21,7 @@ buildGoModule {
   };
 
   # Update with script/update-vendor-hash after changing go.mod / go.sum.
-  vendorHash = "sha256-TnoDRGLZgIW+Oi4zljZezu4IWHIEsu7hJQLOAqlk77Q=";
+  vendorHash = "sha256-vC0jZHoJzGx04MfTxRQa40CiQJllx11goU1kjJODDcY=";
 
   # cgo is required by go-sqlite3.
   env.CGO_ENABLED = "1";
