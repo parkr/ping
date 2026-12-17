@@ -1,4 +1,4 @@
-## v2.0.0 (Unreleased)
+## v2.0.0 (2026-12-16)
 
 ### Security Hardening & Breaking Changes (#172–#189)
 
@@ -28,7 +28,7 @@ See the [v2.0.0 Breaking Changes & Migration Guide](https://github.com/parkr/pin
 - **#198 (CI)**: Added `.github/workflows/go-test.yml` running `go vet ./...`, `go test -count=1 -race ./...`, and benchmark smoke tests (`go test -run=^$ -bench=. -benchtime=1x ./...`) on pushes and pull requests to `main` with SHA-pinned actions and `contents: read` permissions.
 - **#200 (`database`, `ping`)**: Added parallel WAL benchmarks (`BenchmarkCountsEndpoint_WALParallel`, `BenchmarkMixedPingAndCounts_WALParallel`) and a bounded read-only SQLite WAL reader pool (`database.InitializeReadOnly`, enforcing `mode=ro`, `PRAGMA query_only=1`, and `busy_timeout=5000` per connection) for `/counts`, `/all`, and `/_health` while keeping `database.Initialize`'s single writer connection (`SetMaxOpenConns(1)`).
 
-### Additive & Updated v2 Go APIs (#172, #176, #177, #179, #192, #194, #200)
+### Additive & Updated v2 Go APIs (#172, #176, #177, #179, #192, #194, #200, #201)
 
 - **#172**: Updated `go.mod` minimum Go version to `go 1.26`.
 - **#176**: Added `ping.NewHandlerWithAdminToken` and `ping.NewHandlerWithAdminTokenAndTrustedProxies` for Bearer-authenticated `/all` access (plus `-admin-token` / `PING_ADMIN_TOKEN`).
@@ -37,4 +37,4 @@ See the [v2.0.0 Breaking Changes & Migration Guide](https://github.com/parkr/pin
 - **#192**: Added index-backed pagination functions `analytics.PathsPage`, `analytics.HostsPage`, and `analytics.ListDistinctColumnPage` (complementing `analytics.CountsForHostPath` and `analytics.QueryCountsPerHostPath` added in `#174`).
 - **#194**: Added pre-rendered script types and methods `jsv1.StatsScript`, `jsv1.NewStatsScript`, `(*jsv1.StatsScript).Write`, `jsv2.Script`, `jsv2.NewScript`, and `(*jsv2.Script).Write`.
 - **#200**: Added `database.InitializeReadOnly(connection string) (*sqlx.DB, error)` for opening a pooled read-only SQLite WAL reader handle; `ping.Initialize` and `ping.Close` now manage both the writer handle and read-only reader pool.
-- **v2 module path**: Updated the Go module and internal import paths from `github.com/parkr/ping` to `github.com/parkr/ping/v2` for Go Semantic Import Versioning (`go install github.com/parkr/ping/v2/cmd/ping@latest`).
+- **#201**: Updated the Go module and internal import paths from `github.com/parkr/ping` to `github.com/parkr/ping/v2` for Go Semantic Import Versioning (`go install github.com/parkr/ping/v2/cmd/ping@latest`).
