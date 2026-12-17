@@ -1,4 +1,4 @@
-PKG=github.com/parkr/ping
+PKG=github.com/parkr/ping/v2
 REV:=$(shell git rev-parse HEAD)
 
 all: fmt build test

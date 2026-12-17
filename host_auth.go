@@ -6,7 +6,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/parkr/ping/jsv1"
+	"github.com/parkr/ping/v2/jsv1"
 )
 
 func NewHostAuthMiddleware(allowedHosts []string, nextHandler http.Handler) http.Handler {

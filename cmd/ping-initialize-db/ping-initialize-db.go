@@ -4,7 +4,7 @@ import (
 	"log"
 	"os"
 
-	"github.com/parkr/ping/database"
+	"github.com/parkr/ping/v2/database"
 )
 
 func VerifySchema(connection string) error {

@@ -41,7 +41,7 @@ respecting users' privacy when they ask for it.
 Want to run ping? No problem.
 
 ```bash
-$ go install github.com/parkr/ping/cmd/ping@latest
+$ go install github.com/parkr/ping/v2/cmd/ping@latest
 $ PING_DB=./ping_production.sqlite3 ping -http=127.0.0.1:8972 -hosts=example.com
 ```
 

@@ -17,11 +17,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/parkr/ping/analytics"
-	"github.com/parkr/ping/cors"
-	"github.com/parkr/ping/database"
-	"github.com/parkr/ping/dnt"
-	"github.com/parkr/ping/secgpc"
+	"github.com/parkr/ping/v2/analytics"
+	"github.com/parkr/ping/v2/cors"
+	"github.com/parkr/ping/v2/database"
+	"github.com/parkr/ping/v2/dnt"
+	"github.com/parkr/ping/v2/secgpc"
 )
 
 func TestPingEmptyReferrer(t *testing.T) {

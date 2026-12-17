@@ -38,7 +38,7 @@ respecting users' privacy when they ask for it.
 Want to run ping? No problem.
 
 ```bash
-$ go install github.com/parkr/ping/cmd/ping@latest
+$ go install github.com/parkr/ping/v2/cmd/ping@latest
 $ PING_DB=./ping_production.sqlite3 ping -http=127.0.0.1:8972 -hosts=example.com
 ```
 
@@ -130,9 +130,9 @@ control.
 
 ## Go Library API
 
-`ping` targets Go 1.26+ (`github.com/parkr/ping`) and exposes these exported entry points:
+`ping` targets Go 1.26+ (`github.com/parkr/ping/v2`) and exposes these exported entry points:
 
-- `github.com/parkr/ping` (`package ping`):
+- `github.com/parkr/ping/v2` (`package ping`):
   - `func Initialize(connection string) error` and `func Close() error` open and close the SQLite writer connection and read-only WAL reader pool.
   - `func ParseTrustedProxies(raw string) ([]netip.Prefix, error)` parses comma-separated IP addresses or CIDRs.
   - `func NewHandler(allowedHosts []string, pingBaseURL string) *http.ServeMux` builds an HTTP handler trusting loopback proxies (`127.0.0.1/32`, `::1/128`), with `/all` disabled.
@@ -140,19 +140,19 @@ control.
   - `func NewHandlerWithAdminToken(allowedHosts []string, pingBaseURL, adminToken string) *http.ServeMux` enables Bearer-authenticated `/all` when `adminToken` is non-empty, trusting loopback proxies.
   - `func NewHandlerWithAdminTokenAndTrustedProxies(allowedHosts []string, pingBaseURL, adminToken string, trustedProxies []netip.Prefix) *http.ServeMux` configures both `adminToken` and `trustedProxies`.
   - `func NewHostAuthMiddleware(allowedHosts []string, nextHandler http.Handler) http.Handler` enforces `Referer` host allowlisting.
-- `github.com/parkr/ping/database` (`package database`):
+- `github.com/parkr/ping/v2/database` (`package database`):
   - `func Initialize(connection string) (*sqlx.DB, error)` opens the single-connection SQLite WAL writer handle (`SetMaxOpenConns(1)`) and initializes the schema and indexes; `func InitializeForTest() (*sqlx.DB, error)` opens an in-memory database for tests.
   - `func InitializeReadOnly(connection string) (*sqlx.DB, error)` opens a bounded read-only SQLite WAL reader pool (`mode=ro`, `PRAGMA query_only=1`, `busy_timeout=5000`).
   - `type Visit`, `func Get(db *sqlx.DB, id int) (Visit, error)`, `func (v *Visit) Validate() error`, `func (v *Visit) Save(db *sqlx.DB) error`, and `func (v *Visit) String() string` validate, persist, and load visits.
-- `github.com/parkr/ping/analytics` (`package analytics`):
+- `github.com/parkr/ping/v2/analytics` (`package analytics`):
   - `func CountsForHostPath(db *sqlx.DB, host string, path string) (views int, visitors int, err error)`, `func ViewsForHostPath(db *sqlx.DB, host string, path string) (count int, err error)`, and `func VisitorsForHostPath(db *sqlx.DB, host string, path string) (count int, err error)` query view and unique-visitor counts.
   - `func PathsPage(db *sqlx.DB, limit, offset int) ([]string, error)`, `func HostsPage(db *sqlx.DB, limit, offset int) ([]string, error)`, and `func ListDistinctColumnPage(db *sqlx.DB, col string, limit, offset int) ([]string, error)` fetch paginated distinct paths or hosts (up to 1000 rows).
   - `func AllPaths(db *sqlx.DB) (paths []string, err error)`, `func AllHosts(db *sqlx.DB) (hosts []string, err error)`, and `func ListDistinctColumn(db *sqlx.DB, col string) (entries []string, err error)` fetch up to 1000 distinct paths or hosts.
   - Query constants: `QueryVisitorsPerHostPath`, `QueryVisitsPerHostPath`, `QueryCountsPerHostPath`, `QueryAllPaths`, and `QueryAllHosts`.
-- `github.com/parkr/ping/jsv1` (`package jsv1`):
+- `github.com/parkr/ping/v2/jsv1` (`package jsv1`):
   - `func Write(w http.ResponseWriter, code int)` and `func Error(w http.ResponseWriter, code int, err string)` write v1 no-op and JSON-escaped `console.error(...)` JavaScript responses.
   - `type StatsScript`, `func NewStatsScript(pingBaseURL string) *StatsScript`, and `func (s *StatsScript) Write(w http.ResponseWriter)` pre-render and serve `/stats.js`; `func WriteStats(w http.ResponseWriter, pingBaseURL string)` writes `/stats.js` directly.
-- `github.com/parkr/ping/jsv2` (`package jsv2`):
+- `github.com/parkr/ping/v2/jsv2` (`package jsv2`):
   - `type Script`, `func NewScript(pingBaseURL string) *Script`, and `func (s *Script) Write(w http.ResponseWriter, code int)` pre-render and serve the v2 tracking script targeting `<pingBaseURL>/submit.js` (or `window.location.origin` when empty); `func Write(w http.ResponseWriter, code int, pingBaseURL string)` writes it directly.
 
 ## Development & Benchmarks

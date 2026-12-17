@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/parkr/ping"
+	"github.com/parkr/ping/v2"
 )
 
 func newServer(addr string, handler http.Handler) *http.Server {
