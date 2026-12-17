@@ -38,7 +38,18 @@ var defaultTrustedProxies = []netip.Prefix{
 	netip.MustParsePrefix("::1/128"),
 }
 
-var db *sqlx.DB
+var (
+	db           *sqlx.DB
+	readDB       *sqlx.DB
+	readDBSource *sqlx.DB
+)
+
+func readerDB() *sqlx.DB {
+	if readDB != nil && readDBSource == db {
+		return readDB
+	}
+	return db
+}
 
 // ParseTrustedProxies parses a comma-separated list of IP addresses or CIDRs
 // into netip.Prefix values. Empty entries are ignored; an empty input returns nil.
@@ -149,19 +160,44 @@ func extractClientIP(r *http.Request, trusted []netip.Prefix) string {
 }
 
 func Initialize(connection string) error {
-	var err error
-	db, err = database.Initialize(connection)
-	return err
+	if err := Close(); err != nil {
+		return err
+	}
+
+	writerDB, err := database.Initialize(connection)
+	if err != nil {
+		return err
+	}
+
+	reader, err := database.InitializeReadOnly(connection)
+	if err != nil {
+		_ = writerDB.Close()
+		return err
+	}
+
+	db = writerDB
+	readDB = reader
+	readDBSource = writerDB
+	return nil
 }
 
-// Close closes the underlying database connection if open.
+// Close closes the underlying database connections if open.
 func Close() error {
-	if db == nil {
-		return nil
+	var errs []error
+	if readDB != nil && readDB != db {
+		if err := readDB.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	err := db.Close()
+	if db != nil {
+		if err := db.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	db = nil
-	return err
+	readDB = nil
+	readDBSource = nil
+	return errors.Join(errs...)
 }
 
 func parseReferer(referer string) (*url.URL, error) {
@@ -408,12 +444,13 @@ func (c countsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if db == nil {
+	queryDB := readerDB()
+	if queryDB == nil {
 		jsonError(w, http.StatusServiceUnavailable, "database unavailable")
 		return
 	}
 
-	views, visitors, err := analytics.CountsForHostPath(db, host, path)
+	views, visitors, err := analytics.CountsForHostPath(queryDB, host, path)
 	if err != nil {
 		log.Printf("error querying counts: %v", err)
 		jsonError(w, http.StatusInternalServerError, "unable to query analytics")
@@ -474,16 +511,17 @@ func all(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if db == nil {
+	queryDB := readerDB()
+	if queryDB == nil {
 		jsonError(w, http.StatusServiceUnavailable, "database unavailable")
 		return
 	}
 
 	var entries []string
 	if thing == "path" {
-		entries, err = analytics.PathsPage(db, limit, offset)
+		entries, err = analytics.PathsPage(queryDB, limit, offset)
 	} else {
-		entries, err = analytics.HostsPage(db, limit, offset)
+		entries, err = analytics.HostsPage(queryDB, limit, offset)
 	}
 	if err != nil {
 		log.Printf("error querying distinct entries: %v", err)
@@ -528,12 +566,13 @@ func (s statsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func health(w http.ResponseWriter, r *http.Request) {
-	if db == nil {
+	queryDB := readerDB()
+	if queryDB == nil {
 		http.Error(w, "error initializing db", http.StatusInternalServerError)
 		return
 	}
 
-	if err := db.Ping(); err != nil {
+	if err := queryDB.Ping(); err != nil {
 		log.Printf("error pinging db: %v", err)
 		http.Error(w, "database unavailable", http.StatusInternalServerError)
 		return

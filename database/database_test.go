@@ -1,9 +1,12 @@
 package database_test
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -604,5 +607,356 @@ func TestVisitSave_ConcurrentDistinctDBs(t *testing.T) {
 		if count != writersPerDB*writesEach {
 			t.Errorf("%s: expected %d visits, got %d", tc.label, writersPerDB*writesEach, count)
 		}
+	}
+}
+
+func assertReadOnlyEnforcement(t *testing.T, roDB *sqlx.DB, wantCount int) {
+	t.Helper()
+
+	var queryOnly int
+	if err := roDB.QueryRow("PRAGMA query_only;").Scan(&queryOnly); err != nil {
+		t.Fatalf("querying PRAGMA query_only: %v", err)
+	}
+	if queryOnly != 1 {
+		t.Errorf("expected PRAGMA query_only=1, got %d", queryOnly)
+	}
+
+	var busyTimeout int
+	if err := roDB.QueryRow("PRAGMA busy_timeout;").Scan(&busyTimeout); err != nil {
+		t.Fatalf("querying PRAGMA busy_timeout: %v", err)
+	}
+	if busyTimeout != 5000 {
+		t.Errorf("expected PRAGMA busy_timeout=5000, got %d", busyTimeout)
+	}
+
+	var count int
+	if err := roDB.Get(&count, "SELECT COUNT(*) FROM visits;"); err != nil {
+		t.Fatalf("SELECT COUNT(*) on read-only db failed: %v", err)
+	}
+	if count != wantCount {
+		t.Errorf("SELECT COUNT(*) = %d, want %d", count, wantCount)
+	}
+
+	writeStmts := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "INSERT",
+			sql:  `INSERT INTO visits (ip, host, path, user_agent, created_at) VALUES ('127.0.0.1', 'example.org', '/blocked', 'ua', '2026-12-17 00:00:00')`,
+		},
+		{
+			name: "UPDATE",
+			sql:  `UPDATE visits SET path = '/mutated'`,
+		},
+		{
+			name: "DELETE",
+			sql:  `DELETE FROM visits`,
+		},
+		{
+			name: "CREATE TABLE",
+			sql:  `CREATE TABLE blocked_write (id integer PRIMARY KEY)`,
+		},
+	}
+
+	for _, stmt := range writeStmts {
+		if _, err := roDB.Exec(stmt.sql); err == nil {
+			t.Errorf("%s unexpectedly succeeded on read-only connection", stmt.name)
+		}
+	}
+}
+
+func TestInitializeReadOnly_RejectsInvalidAndNonexistentInputs(t *testing.T) {
+	tmpDir := t.TempDir()
+	existingPath := filepath.Join(tmpDir, "existing.sqlite3")
+	wdb, err := database.Initialize(existingPath)
+	if err != nil {
+		t.Fatalf("Initialize(%q) error: %v", existingPath, err)
+	}
+	_ = wdb.Close()
+
+	missingPath := filepath.Join(tmpDir, "missing.sqlite3")
+	missingURIPath := filepath.Join(tmpDir, "missing-uri.sqlite3")
+	corruptPath := filepath.Join(tmpDir, "corrupt.sqlite3")
+	if err := os.WriteFile(corruptPath, []byte("not a valid sqlite database"), 0600); err != nil {
+		t.Fatalf("writing corrupt file: %v", err)
+	}
+
+	invalidCases := []struct {
+		name string
+		conn string
+	}{
+		{name: "empty", conn: ""},
+		{name: "spaces", conn: "   "},
+		{name: "tabs and newlines", conn: "\t\n"},
+		{name: "in-memory", conn: ":memory:"},
+		{name: "in-memory with whitespace", conn: " :memory: "},
+		{name: "file URI empty", conn: "file:"},
+		{name: "file URI empty with query", conn: "file:?mode=ro"},
+		{name: "file URI :memory:", conn: "file::memory:"},
+		{name: "file URI :memory: shared", conn: "file::memory:?cache=shared"},
+		{name: "file URI mode=memory", conn: "file:" + filepath.ToSlash(existingPath) + "?mode=memory"},
+		{name: "file URI conflicting mode=ro and mode=memory", conn: "file:" + filepath.ToSlash(existingPath) + "?mode=ro&mode=memory"},
+		{name: "file URI invalid query escape", conn: "file:" + filepath.ToSlash(existingPath) + "?bad=%ZZ"},
+		{name: "nonexistent plain path", conn: missingPath},
+		{name: "nonexistent file URI with rwc", conn: "file:" + filepath.ToSlash(missingURIPath) + "?mode=rwc&_query_only=0"},
+		{name: "corrupt db file", conn: corruptPath},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			roDB, err := database.InitializeReadOnly(tc.conn)
+			if err == nil {
+				if roDB != nil {
+					_ = roDB.Close()
+				}
+				t.Fatalf("InitializeReadOnly(%q) expected error, got nil", tc.conn)
+			}
+			if roDB != nil {
+				_ = roDB.Close()
+				t.Fatalf("InitializeReadOnly(%q) expected nil db on error, got non-nil", tc.conn)
+			}
+		})
+	}
+
+	for _, p := range []string{missingPath, missingURIPath} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("InitializeReadOnly unexpectedly created nonexistent file %q (stat err=%v)", p, err)
+		}
+	}
+}
+
+func TestInitializeReadOnly_EnforcesReadOnlyAndSpecialPathsAndOverrides(t *testing.T) {
+	tmpDir := t.TempDir()
+	specialDir := filepath.Join(tmpDir, "dir with spaces")
+	if err := os.MkdirAll(specialDir, 0750); err != nil {
+		t.Fatalf("mkdir %q: %v", specialDir, err)
+	}
+	specialName := "visit #1 %25test%.sqlite3"
+	specialPath := filepath.Join(specialDir, specialName)
+
+	writerDB, err := database.Initialize(specialPath)
+	if err != nil {
+		t.Fatalf("Initialize(%q) error: %v", specialPath, err)
+	}
+	defer writerDB.Close()
+
+	seed := &database.Visit{
+		IP:        "192.0.2.5",
+		Host:      "example.org",
+		Path:      "/special",
+		UserAgent: "test-ua",
+		CreatedAt: "2026-12-17 00:00:00",
+	}
+	if err := seed.Save(writerDB); err != nil {
+		t.Fatalf("seeding specialPath: %v", err)
+	}
+
+	roSpecial, err := database.InitializeReadOnly(specialPath)
+	if err != nil {
+		t.Fatalf("InitializeReadOnly(%q) error: %v", specialPath, err)
+	}
+	defer roSpecial.Close()
+
+	wantMaxConns := min(max(runtime.GOMAXPROCS(0), 2), 8)
+	if got := roSpecial.Stats().MaxOpenConnections; got != wantMaxConns {
+		t.Errorf("expected MaxOpenConnections=%d, got %d", wantMaxConns, got)
+	}
+	assertReadOnlyEnforcement(t, roSpecial, 1)
+
+	// Hold multiple connections simultaneously to verify pool-wide PRAGMA enforcement.
+	ctx := context.Background()
+	conns := make([]*sql.Conn, 0, wantMaxConns)
+	for i := 0; i < wantMaxConns; i++ {
+		c, err := roSpecial.Conn(ctx)
+		if err != nil {
+			t.Fatalf("acquiring pooled conn %d: %v", i, err)
+		}
+		conns = append(conns, c)
+		var qOnly, timeout int
+		if err := c.QueryRowContext(ctx, "PRAGMA query_only;").Scan(&qOnly); err != nil || qOnly != 1 {
+			t.Errorf("conn %d PRAGMA query_only = (%d, %v), want (1, nil)", i, qOnly, err)
+		}
+		if err := c.QueryRowContext(ctx, "PRAGMA busy_timeout;").Scan(&timeout); err != nil || timeout != 5000 {
+			t.Errorf("conn %d PRAGMA busy_timeout = (%d, %v), want (5000, nil)", i, timeout, err)
+		}
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+
+	assertNoUnexpectedFiles := func(dir, dbName string) {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir(%q): %v", dir, err)
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" {
+				t.Errorf("unexpected file created in %q: %q", dir, name)
+			}
+		}
+	}
+
+	// Confirm escaping prevented creating truncated files at '#'.
+	assertNoUnexpectedFiles(specialDir, specialName)
+
+	// Also verify a literal '?' in the filename (alongside '#', '%', and spaces)
+	// is escaped properly rather than parsed as a URI query string.
+	qDir := filepath.Join(tmpDir, "question dir")
+	if err := os.MkdirAll(qDir, 0750); err != nil {
+		t.Fatalf("mkdir %q: %v", qDir, err)
+	}
+	seedPath := filepath.Join(qDir, "seed.sqlite3")
+	seedDB, err := database.Initialize(seedPath)
+	if err != nil {
+		t.Fatalf("Initialize(%q) error: %v", seedPath, err)
+	}
+	if err := seed.Save(seedDB); err != nil {
+		_ = seedDB.Close()
+		t.Fatalf("seeding qDir db: %v", err)
+	}
+	if err := seedDB.Close(); err != nil {
+		t.Fatalf("closing seedDB: %v", err)
+	}
+	qName := "visit #1?%25test%.sqlite3"
+	qPath := filepath.Join(qDir, qName)
+	if err := os.Rename(seedPath, qPath); err != nil {
+		t.Fatalf("renaming to %q: %v", qPath, err)
+	}
+	roQ, err := database.InitializeReadOnly(qPath)
+	if err != nil {
+		t.Fatalf("InitializeReadOnly(%q) error: %v", qPath, err)
+	}
+	defer roQ.Close()
+	assertReadOnlyEnforcement(t, roQ, 1)
+	assertNoUnexpectedFiles(qDir, qName)
+
+	// Verify file: URI query parameter overrides force read-only enforcement.
+	stdPath := filepath.Join(tmpDir, "uri-override.sqlite3")
+	stdWriter, err := database.Initialize(stdPath)
+	if err != nil {
+		t.Fatalf("Initialize(%q) error: %v", stdPath, err)
+	}
+	defer stdWriter.Close()
+	if err := seed.Save(stdWriter); err != nil {
+		t.Fatalf("seeding stdPath: %v", err)
+	}
+
+	slashPath := filepath.ToSlash(stdPath)
+	uriCases := []struct {
+		name string
+		dsn  string
+	}{
+		{
+			name: "plain file URI",
+			dsn:  "file:" + slashPath,
+		},
+		{
+			name: "overrides mode=rwc, _query_only=0, _busy_timeout=0, _timeout=0, strips fragment",
+			dsn:  "file:" + slashPath + "?mode=rwc&_query_only=0&_busy_timeout=0&_timeout=0#fragment",
+		},
+		{
+			name: "overrides mode=rw and _query_only=false",
+			dsn:  "file:" + slashPath + "?cache=private&mode=rw&_query_only=false",
+		},
+	}
+
+	for _, tc := range uriCases {
+		t.Run(tc.name, func(t *testing.T) {
+			roURI, err := database.InitializeReadOnly(tc.dsn)
+			if err != nil {
+				t.Fatalf("InitializeReadOnly(%q) error: %v", tc.dsn, err)
+			}
+			defer roURI.Close()
+			assertReadOnlyEnforcement(t, roURI, 1)
+		})
+	}
+}
+
+func TestInitializeReadOnly_ConcurrentWritersAndReaders_NoBusyError(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "wal-ro-stress.sqlite3")
+	writerDB, err := database.Initialize(dbPath)
+	if err != nil {
+		t.Fatalf("Initialize(%q) error: %v", dbPath, err)
+	}
+	defer writerDB.Close()
+
+	readerDB, err := database.InitializeReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("InitializeReadOnly(%q) error: %v", dbPath, err)
+	}
+	defer readerDB.Close()
+
+	const (
+		writers         = 16
+		writesPerWriter = 25
+		readers         = 16
+		readsPerReader  = 25
+	)
+
+	start := make(chan struct{})
+	errCh := make(chan error, writers*writesPerWriter+readers*readsPerReader)
+	var wg sync.WaitGroup
+
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			<-start
+			ip := fmt.Sprintf("192.0.2.%d", workerID+1)
+			for i := 0; i < writesPerWriter; i++ {
+				v := &database.Visit{
+					IP:        ip,
+					Host:      "example.org",
+					Path:      "/concurrent-ro",
+					UserAgent: "stress-test",
+					CreatedAt: time.Now().UTC().Format(database.SQLDateTimeFormat),
+				}
+				if err := v.Save(writerDB); err != nil {
+					errCh <- fmt.Errorf("writer %d iter %d: %w", workerID, i, err)
+					return
+				}
+			}
+		}(w)
+	}
+
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func(readerID int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < readsPerReader; i++ {
+				views, visitors, err := analytics.CountsForHostPath(readerDB, "example.org", "/concurrent-ro")
+				if err != nil {
+					errCh <- fmt.Errorf("reader %d iter %d: %w", readerID, i, err)
+					return
+				}
+				if visitors > views {
+					errCh <- fmt.Errorf("reader %d iter %d: visitors (%d) > views (%d)", readerID, i, visitors, views)
+					return
+				}
+			}
+		}(r)
+	}
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Errorf("concurrent read/write error: %v", err)
+	}
+
+	views, visitors, err := analytics.CountsForHostPath(readerDB, "example.org", "/concurrent-ro")
+	if err != nil {
+		t.Fatalf("final CountsForHostPath(readerDB) error: %v", err)
+	}
+	if views != writers*writesPerWriter {
+		t.Errorf("expected %d views, got %d", writers*writesPerWriter, views)
+	}
+	if visitors != writers {
+		t.Errorf("expected %d visitors, got %d", writers, visitors)
 	}
 }

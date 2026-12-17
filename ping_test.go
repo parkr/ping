@@ -8,9 +8,11 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"unicode"
 	"unicode/utf8"
@@ -1938,5 +1940,308 @@ func TestExtractClientIP_IPv4ExactnessAndIPv6Canonicalization(t *testing.T) {
 				t.Errorf("extractClientIP() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestInitializeAndClose_DualWriterAndReaderHandles(t *testing.T) {
+	origDB, origReadDB, origReadDBSource := db, readDB, readDBSource
+	db, readDB, readDBSource = nil, nil, nil
+	defer func() {
+		_ = Close()
+		db = origDB
+		readDB = origReadDB
+		readDBSource = origReadDBSource
+	}()
+
+	// Failing Initialize calls must leave no partial open handles behind.
+	for _, badConn := range []string{"", "   ", ":memory:"} {
+		if err := Initialize(badConn); err == nil {
+			t.Fatalf("Initialize(%q) expected error, got nil", badConn)
+		}
+		if db != nil || readDB != nil || readDBSource != nil || readerDB() != nil {
+			t.Fatalf("Initialize(%q) left non-nil db handles: db=%v readDB=%v readDBSource=%v", badConn, db, readDB, readDBSource)
+		}
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "dual-pool.sqlite3")
+	if err := Initialize(dbPath); err != nil {
+		t.Fatalf("Initialize(%q) error: %v", dbPath, err)
+	}
+
+	if db == nil || readDB == nil || readDB == db || readDBSource != db || readerDB() != readDB {
+		t.Fatalf("unexpected handle wiring after Initialize: db=%p readDB=%p readDBSource=%p readerDB=%p", db, readDB, readDBSource, readerDB())
+	}
+	if maxWriter := db.Stats().MaxOpenConnections; maxWriter != 1 {
+		t.Errorf("expected writer MaxOpenConnections=1, got %d", maxWriter)
+	}
+	if maxReader := readDB.Stats().MaxOpenConnections; maxReader < 2 || maxReader > 8 {
+		t.Errorf("expected reader MaxOpenConnections in [2, 8], got %d", maxReader)
+	}
+
+	var queryOnly int
+	if err := readDB.QueryRow("PRAGMA query_only;").Scan(&queryOnly); err != nil {
+		t.Fatalf("querying readDB PRAGMA query_only: %v", err)
+	}
+	if queryOnly != 1 {
+		t.Errorf("expected readDB query_only=1, got %d", queryOnly)
+	}
+	if _, err := readDB.Exec(`INSERT INTO visits (ip, host, path, user_agent, created_at) VALUES ('127.0.0.1', 'example.org', '/ro', 'ua', '2026-12-17 00:00:00')`); err == nil {
+		t.Fatal("expected INSERT on readDB to fail")
+	}
+
+	handler := NewHandlerWithAdminToken([]string{"example.org"}, "", "test-secret")
+
+	// Write a visit via /ping (writer handle).
+	pingReq, err := http.NewRequest(http.MethodGet, "/ping", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pingReq.Header.Set("Referer", "https://example.org/dual-pool")
+	pingReq.Header.Set("User-Agent", "go test client")
+	pingRec := httptest.NewRecorder()
+	handler.ServeHTTP(pingRec, pingReq)
+	assertStatusCode(t, pingRec, http.StatusCreated)
+
+	// Read endpoints succeed via readDB.
+	countsReq, err := http.NewRequest(http.MethodGet, "/counts?host=example.org&path=/dual-pool", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	countsRec := httptest.NewRecorder()
+	handler.ServeHTTP(countsRec, countsReq)
+	assertStatusCode(t, countsRec, http.StatusOK)
+	if got := countsRec.Body.String(); got != `{"views":1,"visitors":1}` {
+		t.Errorf("counts body = %q, want %q", got, `{"views":1,"visitors":1}`)
+	}
+
+	allReq, err := http.NewRequest(http.MethodGet, "/all?type=path", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allReq.Header.Set("Authorization", "Bearer test-secret")
+	allRec := httptest.NewRecorder()
+	handler.ServeHTTP(allRec, allReq)
+	assertStatusCode(t, allRec, http.StatusOK)
+	if got := allRec.Body.String(); got != `{"entries":["/dual-pool"]}` {
+		t.Errorf("all body = %q, want %q", got, `{"entries":["/dual-pool"]}`)
+	}
+
+	healthReq, err := http.NewRequest(http.MethodGet, "/_health", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthRec := httptest.NewRecorder()
+	handler.ServeHTTP(healthRec, healthReq)
+	assertStatusCode(t, healthRec, http.StatusOK)
+
+	// Prove /counts, /all, and /_health route through readDB (while /ping uses writer db).
+	if err := readDB.Close(); err != nil {
+		t.Fatalf("closing readDB directly: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		req  *http.Request
+	}{
+		{name: "counts", req: httptest.NewRequest(http.MethodGet, "/counts?host=example.org&path=/dual-pool", nil)},
+		{name: "all", req: func() *http.Request {
+			r := httptest.NewRequest(http.MethodGet, "/all?type=path", nil)
+			r.Header.Set("Authorization", "Bearer test-secret")
+			return r
+		}()},
+		{name: "health", req: httptest.NewRequest(http.MethodGet, "/_health", nil)},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, tc.req)
+		assertStatusCode(t, rec, http.StatusInternalServerError)
+	}
+
+	pingWhileReaderClosed := httptest.NewRecorder()
+	handler.ServeHTTP(pingWhileReaderClosed, pingReq)
+	assertStatusCode(t, pingWhileReaderClosed, http.StatusCreated)
+
+	// Re-initializing replaces prior handles cleanly; Close() closes both writer and reader.
+	if err := Initialize(dbPath); err != nil {
+		t.Fatalf("re-Initialize(%q) error: %v", dbPath, err)
+	}
+	writerHandle := db
+	readerHandle := readDB
+
+	if err := Close(); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+	if db != nil || readDB != nil || readDBSource != nil || readerDB() != nil {
+		t.Fatalf("expected nil handles after Close(); got db=%v readDB=%v readDBSource=%v", db, readDB, readDBSource)
+	}
+	if err := writerHandle.Ping(); err == nil {
+		t.Error("expected writerHandle.Ping() to fail after Close()")
+	}
+	if err := readerHandle.Ping(); err == nil {
+		t.Error("expected readerHandle.Ping() to fail after Close()")
+	}
+	if err := Close(); err != nil {
+		t.Fatalf("expected idempotent Close() error=nil, got: %v", err)
+	}
+}
+
+func TestReaderDBFallback_DirectTestDBWithoutInitialize(t *testing.T) {
+	origDB, origReadDB, origReadDBSource := db, readDB, readDBSource
+	defer func() {
+		db = origDB
+		readDB = origReadDB
+		readDBSource = origReadDBSource
+	}()
+
+	testDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("InitializeForTest() error: %v", err)
+	}
+	defer testDB.Close()
+
+	// Also populate a stale closed readDB from a different source to verify readDBSource guard.
+	staleDB, err := database.InitializeForTest()
+	if err != nil {
+		t.Fatalf("InitializeForTest() for staleDB error: %v", err)
+	}
+	_ = staleDB.Close()
+
+	db = testDB
+	readDB = staleDB
+	readDBSource = staleDB
+
+	if got := readerDB(); got != testDB {
+		t.Fatalf("expected readerDB() fallback to testDB (%p), got %p", testDB, got)
+	}
+
+	handler := NewHandlerWithAdminToken([]string{"example.org"}, "", "test-secret")
+
+	pingReq := httptest.NewRequest(http.MethodGet, "/ping", nil)
+	pingReq.Header.Set("Referer", "https://example.org/fallback")
+	pingReq.Header.Set("User-Agent", "go test client")
+	pingRec := httptest.NewRecorder()
+	handler.ServeHTTP(pingRec, pingReq)
+	assertStatusCode(t, pingRec, http.StatusCreated)
+
+	countsRec := httptest.NewRecorder()
+	handler.ServeHTTP(countsRec, httptest.NewRequest(http.MethodGet, "/counts?host=example.org&path=/fallback", nil))
+	assertStatusCode(t, countsRec, http.StatusOK)
+	if got := countsRec.Body.String(); got != `{"views":1,"visitors":1}` {
+		t.Errorf("counts body = %q, want %q", got, `{"views":1,"visitors":1}`)
+	}
+
+	allReq := httptest.NewRequest(http.MethodGet, "/all?type=path", nil)
+	allReq.Header.Set("Authorization", "Bearer test-secret")
+	allRec := httptest.NewRecorder()
+	handler.ServeHTTP(allRec, allReq)
+	assertStatusCode(t, allRec, http.StatusOK)
+	if got := allRec.Body.String(); got != `{"entries":["/fallback"]}` {
+		t.Errorf("all body = %q, want %q", got, `{"entries":["/fallback"]}`)
+	}
+
+	healthRec := httptest.NewRecorder()
+	handler.ServeHTTP(healthRec, httptest.NewRequest(http.MethodGet, "/_health", nil))
+	assertStatusCode(t, healthRec, http.StatusOK)
+	if got := healthRec.Body.String(); got != "healthy" {
+		t.Errorf("health body = %q, want %q", got, "healthy")
+	}
+}
+
+func TestInitialize_ConcurrentHTTPWritesAndReads(t *testing.T) {
+	origDB, origReadDB, origReadDBSource := db, readDB, readDBSource
+	db, readDB, readDBSource = nil, nil, nil
+	defer func() {
+		_ = Close()
+		db = origDB
+		readDB = origReadDB
+		readDBSource = origReadDBSource
+	}()
+
+	dbPath := filepath.Join(t.TempDir(), "concurrent-http.sqlite3")
+	if err := Initialize(dbPath); err != nil {
+		t.Fatalf("Initialize(%q) error: %v", dbPath, err)
+	}
+
+	handler := NewHandlerWithAdminToken([]string{"example.org"}, "", "test-secret")
+
+	// Seed an initial visit so /counts always finds valid JSON data.
+	seedReq := httptest.NewRequest(http.MethodGet, "/ping", nil)
+	seedReq.Header.Set("Referer", "https://example.org/concurrent")
+	seedReq.Header.Set("User-Agent", "seed-client")
+	seedRec := httptest.NewRecorder()
+	handler.ServeHTTP(seedRec, seedReq)
+	assertStatusCode(t, seedRec, http.StatusCreated)
+
+	const (
+		writers         = 8
+		writesPerWriter = 15
+		readers         = 16
+		readsPerReader  = 25
+	)
+
+	start := make(chan struct{})
+	errCh := make(chan error, writers*writesPerWriter+readers*readsPerReader)
+	var wg sync.WaitGroup
+
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < writesPerWriter; i++ {
+				req := httptest.NewRequest(http.MethodGet, "/ping", nil)
+				req.Header.Set("Referer", "https://example.org/concurrent")
+				req.Header.Set("User-Agent", "concurrent-writer")
+				req.RemoteAddr = fmt.Sprintf("198.51.100.%d:1234", workerID+1)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				if rec.Code != http.StatusCreated {
+					errCh <- fmt.Errorf("writer %d iter %d: status=%d body=%s", workerID, i, rec.Code, rec.Body.String())
+					return
+				}
+			}
+		}(w)
+	}
+
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func(readerID int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < readsPerReader; i++ {
+				req := httptest.NewRequest(http.MethodGet, "/counts?host=example.org&path=/concurrent", nil)
+				req.Header.Set("Referer", "https://example.org/concurrent")
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					errCh <- fmt.Errorf("reader %d iter %d: status=%d body=%s", readerID, i, rec.Code, rec.Body.String())
+					return
+				}
+			}
+		}(r)
+	}
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Errorf("concurrent HTTP error: %v", err)
+	}
+
+	countsRec := httptest.NewRecorder()
+	handler.ServeHTTP(countsRec, httptest.NewRequest(http.MethodGet, "/counts?host=example.org&path=/concurrent", nil))
+	assertStatusCode(t, countsRec, http.StatusOK)
+	var body struct {
+		Views    int `json:"views"`
+		Visitors int `json:"visitors"`
+	}
+	if err := json.Unmarshal(countsRec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decoding final counts: %v", err)
+	}
+	wantViews := 1 + writers*writesPerWriter
+	if body.Views != wantViews {
+		t.Errorf("final views = %d, want %d", body.Views, wantViews)
+	}
+	if body.Visitors != writers+1 {
+		t.Errorf("final visitors = %d, want %d", body.Visitors, writers+1)
 	}
 }
