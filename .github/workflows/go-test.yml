@@ -1,0 +1,29 @@
+name: Go test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Run Go Tests
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: "1.27.x"
+        check-latest: true
+    - name: Run go vet
+      run: go vet ./...
+    - name: Run go test with race detector
+      run: go test -count=1 -race ./...
+    - name: Run benchmark smoke tests
+      run: go test -run=^$ -bench=. -benchtime=1x ./...
