@@ -30,10 +30,11 @@ See the [v2.0.0 Breaking Changes & Migration Guide](https://github.com/parkr/pin
 
 ### Additive & Updated v2 Go APIs (#172, #176, #177, #179, #192, #194, #200)
 
-- **#172**: Updated `go.mod` minimum Go version to `go 1.26` (module path remains `github.com/parkr/ping`).
+- **#172**: Updated `go.mod` minimum Go version to `go 1.26`.
 - **#176**: Added `ping.NewHandlerWithAdminToken` and `ping.NewHandlerWithAdminTokenAndTrustedProxies` for Bearer-authenticated `/all` access (plus `-admin-token` / `PING_ADMIN_TOKEN`).
 - **#177**: Added `ping.ParseTrustedProxies` and `ping.NewHandlerWithTrustedProxies` for explicit `X-Forwarded-For` proxy trust configuration (plus `-trusted-proxies`).
 - **#179**: Updated `jsv2.Write(w http.ResponseWriter, code int, pingBaseURL string)` to accept `pingBaseURL` rather than hardcoding the submit URL.
 - **#192**: Added index-backed pagination functions `analytics.PathsPage`, `analytics.HostsPage`, and `analytics.ListDistinctColumnPage` (complementing `analytics.CountsForHostPath` and `analytics.QueryCountsPerHostPath` added in `#174`).
 - **#194**: Added pre-rendered script types and methods `jsv1.StatsScript`, `jsv1.NewStatsScript`, `(*jsv1.StatsScript).Write`, `jsv2.Script`, `jsv2.NewScript`, and `(*jsv2.Script).Write`.
 - **#200**: Added `database.InitializeReadOnly(connection string) (*sqlx.DB, error)` for opening a pooled read-only SQLite WAL reader handle; `ping.Initialize` and `ping.Close` now manage both the writer handle and read-only reader pool.
+- **v2 module path**: Updated the Go module and internal import paths from `github.com/parkr/ping` to `github.com/parkr/ping/v2` for Go Semantic Import Versioning (`go install github.com/parkr/ping/v2/cmd/ping@latest`).

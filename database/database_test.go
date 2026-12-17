@@ -14,8 +14,8 @@ import (
 
 	"github.com/jmoiron/sqlx"
 	_ "github.com/mattn/go-sqlite3"
-	"github.com/parkr/ping/analytics"
-	"github.com/parkr/ping/database"
+	"github.com/parkr/ping/v2/analytics"
+	"github.com/parkr/ping/v2/database"
 )
 
 func TestInitialize_RejectsEmptyAndInvalidDB(t *testing.T) {

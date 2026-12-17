@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
-	"github.com/parkr/ping/database"
+	"github.com/parkr/ping/v2/database"
 )
 
 var benchStringSink string

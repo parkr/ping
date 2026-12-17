@@ -1,4 +1,4 @@
-module github.com/parkr/ping
+module github.com/parkr/ping/v2
 
 go 1.26
 

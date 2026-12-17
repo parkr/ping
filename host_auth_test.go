@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/parkr/ping/database"
+	"github.com/parkr/ping/v2/database"
 )
 
 func TestHostAuth_EmptyAllowlistRejectsAllReferers(t *testing.T) {
