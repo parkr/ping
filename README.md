@@ -133,13 +133,17 @@ control.
 `ping` targets Go 1.26+ (`github.com/parkr/ping`) and exposes these exported entry points:
 
 - `github.com/parkr/ping` (`package ping`):
-  - `func Initialize(connection string) error` and `func Close() error` open and close the SQLite database.
+  - `func Initialize(connection string) error` and `func Close() error` open and close the SQLite writer connection and read-only WAL reader pool.
   - `func ParseTrustedProxies(raw string) ([]netip.Prefix, error)` parses comma-separated IP addresses or CIDRs.
   - `func NewHandler(allowedHosts []string, pingBaseURL string) *http.ServeMux` builds an HTTP handler trusting loopback proxies (`127.0.0.1/32`, `::1/128`), with `/all` disabled.
   - `func NewHandlerWithTrustedProxies(allowedHosts []string, pingBaseURL string, trustedProxies []netip.Prefix) *http.ServeMux` honors `X-Forwarded-For` only from `trustedProxies`, with `/all` disabled.
   - `func NewHandlerWithAdminToken(allowedHosts []string, pingBaseURL, adminToken string) *http.ServeMux` enables Bearer-authenticated `/all` when `adminToken` is non-empty, trusting loopback proxies.
   - `func NewHandlerWithAdminTokenAndTrustedProxies(allowedHosts []string, pingBaseURL, adminToken string, trustedProxies []netip.Prefix) *http.ServeMux` configures both `adminToken` and `trustedProxies`.
   - `func NewHostAuthMiddleware(allowedHosts []string, nextHandler http.Handler) http.Handler` enforces `Referer` host allowlisting.
+- `github.com/parkr/ping/database` (`package database`):
+  - `func Initialize(connection string) (*sqlx.DB, error)` opens the single-connection SQLite WAL writer handle (`SetMaxOpenConns(1)`) and initializes the schema and indexes; `func InitializeForTest() (*sqlx.DB, error)` opens an in-memory database for tests.
+  - `func InitializeReadOnly(connection string) (*sqlx.DB, error)` opens a bounded read-only SQLite WAL reader pool (`mode=ro`, `PRAGMA query_only=1`, `busy_timeout=5000`).
+  - `type Visit`, `func Get(db *sqlx.DB, id int) (Visit, error)`, `func (v *Visit) Validate() error`, `func (v *Visit) Save(db *sqlx.DB) error`, and `func (v *Visit) String() string` validate, persist, and load visits.
 - `github.com/parkr/ping/analytics` (`package analytics`):
   - `func CountsForHostPath(db *sqlx.DB, host string, path string) (views int, visitors int, err error)`, `func ViewsForHostPath(db *sqlx.DB, host string, path string) (count int, err error)`, and `func VisitorsForHostPath(db *sqlx.DB, host string, path string) (count int, err error)` query view and unique-visitor counts.
   - `func PathsPage(db *sqlx.DB, limit, offset int) ([]string, error)`, `func HostsPage(db *sqlx.DB, limit, offset int) ([]string, error)`, and `func ListDistinctColumnPage(db *sqlx.DB, col string, limit, offset int) ([]string, error)` fetch paginated distinct paths or hosts (up to 1000 rows).
@@ -156,8 +160,9 @@ control.
 Run tests with the race detector, `go vet`, and hot-path benchmarks (CGO is required by `go-sqlite3`):
 
 ```bash
-$ go test -count=1 -race ./...
 $ go vet ./...
-$ go test -run=^$ -bench=. -benchmem ./...
+$ go test -count=1 -race ./...
+$ go test -run=^$ -bench=. -benchtime=1x ./...   # benchmark smoke check (run in CI)
+$ go test -run=^$ -bench=. -benchmem ./...       # full benchmarks
 ```
 

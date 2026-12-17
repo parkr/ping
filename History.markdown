@@ -16,7 +16,7 @@ See the [v2.0.0 Breaking Changes & Migration Guide](https://github.com/parkr/pin
 - **CORS `Origin` hardening (#181, #189)**: Removed `Referer` fallback in `cors`, required a single valid `http`/`https` `Origin` with no userinfo/path/query/fragment, returned `403 Forbidden` on disallowed `OPTIONS` preflight requests, always set `Vary: Origin`, and updated v2 tests to supply `Origin` (#189).
 - **Container, CI, healthcheck, Nix, and local defaults (#184–#188)**: Built static non-root distroless Docker images with `ping-healthcheck` (#184); SHA-pinned GitHub Actions workflows with least-privilege permissions (#185); validated `PORT` (1–65535), 3s timeout, and 4 KiB error body cap in `cmd/ping-healthcheck` (#186); hardened Nix package/module validation and systemd sandboxing (#187); and updated local scripts, `Makefile`, and `README.md` defaults to bind to `127.0.0.1` (#188).
 
-### Hot-Path Benchmarks & Performance Optimizations (#191–#197)
+### Hot-Path Benchmarks, Performance & CI (#191–#198, #200)
 
 - **#191 (`database`)**: Added hot-path benchmarks and optimized `Visit.Save`, `Visit.Validate`, and `Visit.String` using a cached positional prepared `INSERT` statement, direct length checks, and string concatenation.
 - **#192 (`analytics`, `/counts`, `/all`)**: Added benchmarks; switched `/counts` to a single `analytics.CountsForHostPath` query with stack-formatted JSON serialization, cached prepared statements for counts and pagination queries, and replaced offset scans with recursive CTE loose index scans (`PathsPage`, `HostsPage`, `ListDistinctColumnPage`).
@@ -25,8 +25,10 @@ See the [v2.0.0 Breaking Changes & Migration Guide](https://github.com/parkr/pin
 - **#195 (`dnt`, `secgpc`)**: Added benchmarks; eliminated per-request allocations by indexing canonical header keys (`"Dnt"`, `"Sec-Gpc"`), scanning comma-separated values with `strings.Cut`, and skipping redundant header writes.
 - **#196 (`ping`, `host_auth`, `utils`)**: Added benchmarks; added zero-allocation ASCII fast paths for `sanitizeUserInput`, `parseHTTPReferer`, `isValidHost`, and `isValidPath`, zero-split right-to-left `X-Forwarded-For` parsing with canonical IPv4 pass-through, targeted `limitBodyMiddleware` parsing, and a `GET` raw-query fast path (`""` / `"v=2"`) in `pingHandler.ServeHTTP`.
 - **#197 (`ping`)**: Deduplicated the benchmark response writer across root benchmark files and routed `pingHandler`'s `GET` `v=2` fast path through the precomputed `v2Script` payload.
+- **#198 (CI)**: Added `.github/workflows/go-test.yml` running `go vet ./...`, `go test -count=1 -race ./...`, and benchmark smoke tests (`go test -run=^$ -bench=. -benchtime=1x ./...`) on pushes and pull requests to `main` with SHA-pinned actions and `contents: read` permissions.
+- **#200 (`database`, `ping`)**: Added parallel WAL benchmarks (`BenchmarkCountsEndpoint_WALParallel`, `BenchmarkMixedPingAndCounts_WALParallel`) and a bounded read-only SQLite WAL reader pool (`database.InitializeReadOnly`, enforcing `mode=ro`, `PRAGMA query_only=1`, and `busy_timeout=5000` per connection) for `/counts`, `/all`, and `/_health` while keeping `database.Initialize`'s single writer connection (`SetMaxOpenConns(1)`).
 
-### Additive & Updated v2 Go APIs (#172, #176, #177, #179, #192, #194)
+### Additive & Updated v2 Go APIs (#172, #176, #177, #179, #192, #194, #200)
 
 - **#172**: Updated `go.mod` minimum Go version to `go 1.26` (module path remains `github.com/parkr/ping`).
 - **#176**: Added `ping.NewHandlerWithAdminToken` and `ping.NewHandlerWithAdminTokenAndTrustedProxies` for Bearer-authenticated `/all` access (plus `-admin-token` / `PING_ADMIN_TOKEN`).
@@ -34,3 +36,4 @@ See the [v2.0.0 Breaking Changes & Migration Guide](https://github.com/parkr/pin
 - **#179**: Updated `jsv2.Write(w http.ResponseWriter, code int, pingBaseURL string)` to accept `pingBaseURL` rather than hardcoding the submit URL.
 - **#192**: Added index-backed pagination functions `analytics.PathsPage`, `analytics.HostsPage`, and `analytics.ListDistinctColumnPage` (complementing `analytics.CountsForHostPath` and `analytics.QueryCountsPerHostPath` added in `#174`).
 - **#194**: Added pre-rendered script types and methods `jsv1.StatsScript`, `jsv1.NewStatsScript`, `(*jsv1.StatsScript).Write`, `jsv2.Script`, `jsv2.NewScript`, and `(*jsv2.Script).Write`.
+- **#200**: Added `database.InitializeReadOnly(connection string) (*sqlx.DB, error)` for opening a pooled read-only SQLite WAL reader handle; `ping.Initialize` and `ping.Close` now manage both the writer handle and read-only reader pool.
